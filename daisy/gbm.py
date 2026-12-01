@@ -882,3 +882,68 @@ def score_gbm(
         # no exposure gives an expected total of 0; a missing or negative weight gives a missing prediction
         predictions = zero_weight_predictions(predictions, d[model.weight])
     return predictions
+
+
+INTERACTION_MAX_ROWS = 2000
+
+
+def shap_interaction_matrix(
+    model: GBMModel,
+    d: pd.DataFrame,
+    rows_mask: np.ndarray | None = None,
+    max_rows: int = INTERACTION_MAX_ROWS,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """Mean absolute SHAP interaction for each pair of features, on the link scale.
+
+    Rows are taken from ``d`` where ``rows_mask`` is true, and a seeded sample of at most ``max_rows`` is used, since
+    exact interaction values cost time for every row. SHAP splits a pair's interaction equally between its two
+    features, so each pair's value adds both halves back. The diagonal is blank (NaN).
+    """
+    import shap
+
+    features = list(model.features)
+    k = len(features)
+    blank = pd.DataFrame(np.nan, index=features, columns=features)
+    frame = d.reset_index(drop=True)
+    idx = np.arange(len(frame)) if rows_mask is None else np.flatnonzero(np.asarray(rows_mask, dtype=bool))
+    if len(idx) == 0:
+        return blank
+    if len(idx) > max_rows:
+        idx = np.sort(np.random.default_rng(seed).choice(idx, max_rows, replace=False))
+    # keep only the trees the model uses (the booster can hold more after early stopping)
+    trimmed = _lgb().Booster(model_str=model.booster.model_to_string(num_iteration=model.best_iteration or None))
+    X = model._matrix(frame.iloc[idx])
+    # SHAP needs numbers: a categorical column becomes its training codes, and an unseen level (-1) is missing
+    X = X.apply(
+        lambda s: s.cat.codes.where(s.cat.codes >= 0).astype(float)
+        if isinstance(s.dtype, pd.CategoricalDtype)
+        else s.astype(float)
+    )
+    values = np.asarray(shap.TreeExplainer(trimmed).shap_interaction_values(X))
+    values = values[:, :k, :k]
+    total = 2 * np.abs(values).mean(axis=0)
+    np.fill_diagonal(total, np.nan)
+    return pd.DataFrame(total, index=features, columns=features)
+
+
+def top_interactions(matrix: pd.DataFrame, n: int = 10) -> pd.DataFrame:
+    """The strongest feature pairs of an interaction matrix, with each pair's share of the total interaction."""
+    columns = ["Feature 1", "Feature 2", "Mean |interaction|", "Share of total"]
+    values = matrix.to_numpy(float)
+    rows, cols = np.triu_indices(len(matrix.index), k=1)
+    keep = np.isfinite(values[rows, cols])
+    rows, cols = rows[keep], cols[keep]
+    if rows.size == 0:
+        return pd.DataFrame(columns=columns)
+    strength = values[rows, cols]
+    share = strength / strength.sum() if strength.sum() > 0 else np.zeros_like(strength)
+    top = pd.DataFrame(
+        {
+            "Feature 1": matrix.index[rows],
+            "Feature 2": matrix.columns[cols],
+            "Mean |interaction|": strength,
+            "Share of total": share,
+        }
+    )
+    return top.sort_values("Mean |interaction|", ascending=False).head(n).reset_index(drop=True)

@@ -712,3 +712,27 @@ def ratebook_figure(
         margin=dict(l=40, r=20, t=50, b=40),
     )
     return fig
+
+
+def interaction_heatmap_figure(matrix: pd.DataFrame, labels: dict | None = None):
+    """Heatmap of the mean absolute SHAP interaction between each pair of features (blank diagonal)."""
+    go = _go()
+    names = [(labels or {}).get(f, f) for f in matrix.index]
+    fig = go.Figure(
+        go.Heatmap(
+            z=matrix.to_numpy(float),
+            x=names,
+            y=names,
+            colorscale="Blues",
+            colorbar=dict(title="Mean |interaction|"),
+            hovertemplate="%{y} x %{x}<br>%{z:.4f}<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        template="plotly_white",
+        title="Feature interactions (mean absolute SHAP interaction)",
+        xaxis=dict(tickangle=-45),
+        yaxis=dict(autorange="reversed"),
+        margin=dict(l=120, r=20, t=50, b=120),
+    )
+    return fig

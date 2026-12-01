@@ -1,21 +1,21 @@
 feature,label,base_level,min,max,banding,monotonicity,interaction_grouping,modelling_valid,overlays_valid,bins,banding_type
-year,Calendar year,,,,,,,feature,feature,,
-policy_type,Policy Type,,,,,,,feature,feature,,
-policy_status,Policy Status,,,,,,,feature,feature,,
-business_type,Business Type,,,,,,,feature,feature,,
-payment_frequency,Payment Frequency,,,,,,,feature,feature,,
-bonus_score,Bonus Score,,,,,,,feature,feature,,
-driver_age,Driver Age,,,,,,,feature,feature,,
-vehicle_age,Vehicle Age,,,,,,,feature,feature,,
-age_driving_licence,Age licence Obtained,,18,60,1,,,feature,feature,,capped
-fuel_type,Fuel Type,,,,,,,feature,feature,,
-vehicle_value,Vehicle Value,,1000,115000,1000,increasing,,feature,feature,,capped
-seats,Number of Seats,,,,,,,feature,feature,,
-power_to_weight_ratio,Power to Weight Ratio,,5,22,1,decreasing,,feature,feature,,capped
-vehicle_brand,Vehicle Brand,,,,,,,feature,feature,,
-municipality_type,Municipality Type,,,,,,,feature,feature,,
-circulation_area,Circulation Area,,,,,,,feature,feature,,
-PostcodeArea,Postcode Area,,,,,,,,,,
+year,Calendar year,,,,,,Z,feature,feature,,
+policy_type,Policy Type,,,,,,A,feature,feature,,
+policy_status,Policy Status,,,,,,A,feature,feature,,
+business_type,Business Type,,,,,,A,feature,feature,,
+payment_frequency,Payment Frequency,,,,,,A,feature,feature,,
+bonus_score,Bonus Score,,,,,,A,feature,feature,,
+driver_age,Driver Age,,,,,,A,feature,feature,,
+vehicle_age,Vehicle Age,,,,,,A,feature,feature,,
+age_driving_licence,Age licence Obtained,,18,60,1,,A,feature,feature,,capped
+fuel_type,Fuel Type,,,,,,A,feature,feature,,
+vehicle_value,Vehicle Value,,1000,115000,1000,increasing,A,feature,feature,,capped
+seats,Number of Seats,,,,,,A,feature,feature,,
+power_to_weight_ratio,Power to Weight Ratio,,5,22,1,decreasing,A,feature,feature,,capped
+vehicle_brand,Vehicle Brand,,,,,,A,feature,feature,,
+municipality_type,Municipality Type,,,,,,A,feature,feature,,
+circulation_area,Circulation Area,,,,,,A,feature,feature,,
+PostcodeArea,Postcode Area,,,,,,A,,,,
 total_premium,,,,,,,,,,,
 liability_premium,,,,,,,,,,,
 property_damage_premium,,,,,,,,,,,

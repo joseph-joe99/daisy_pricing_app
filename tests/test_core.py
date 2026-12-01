@@ -3206,3 +3206,71 @@ def test_stop_all_runs_with_nothing_running_returns_zero():
     from daisy.tuning import stop_all_runs
 
     assert stop_all_runs(wait=0.1) == 0
+
+
+# ---- GBM feature interactions (SHAP interaction matrix, top pairs and heatmap) ----
+
+
+def _interaction_data(n=3000, seed=3):
+    rng = np.random.default_rng(seed)
+    d = pd.DataFrame(
+        {
+            "x1": rng.uniform(0, 10, n),
+            "x2": rng.uniform(0, 10, n),
+            "x3": rng.uniform(0, 10, n),
+            "g": rng.choice(["a", "b"], n),
+        }
+    )
+    mu = np.exp(-2 + 0.3 * d.x1 + 0.2 * d.x2 + 1.0 * ((d.x1 > 5) & (d.x2 > 5)))
+    d["y"] = rng.poisson(mu)
+    d["train_test"] = np.where(rng.uniform(size=n) < 0.2, 1, 0)
+    return d
+
+
+def test_interaction_matrix_finds_the_built_in_pair_and_top_table_ranks_it():
+    from daisy.gbm import shap_interaction_matrix, top_interactions
+
+    d = _interaction_data()
+    model = build_gbm(
+        d, "y", "N", ["x1", "x2", "x3", "g"], {"objective": "poisson", "num_iterations": 200}, shap_sample="No", num_threads=1
+    )
+    matrix = shap_interaction_matrix(model, d)
+    assert list(matrix.index) == list(matrix.columns) == ["x1", "x2", "x3", "g"]
+    assert np.isnan(matrix.loc["x1", "x1"])
+    assert matrix.loc["x1", "x2"] == pytest.approx(matrix.loc["x2", "x1"])
+    top = top_interactions(matrix, 3)
+    assert {top.loc[0, "Feature 1"], top.loc[0, "Feature 2"]} == {"x1", "x2"}
+    assert top["Share of total"].sum() <= 1 + 1e-9
+    assert list(top.columns) == ["Feature 1", "Feature 2", "Mean |interaction|", "Share of total"]
+
+
+def test_interaction_matrix_uses_only_the_masked_rows_and_is_blank_without_rows():
+    from daisy.gbm import shap_interaction_matrix
+
+    d = _interaction_data(n=400)
+    model = build_gbm(
+        d, "y", "N", ["x1", "x2", "x3", "g"], {"objective": "poisson", "num_iterations": 20}, shap_sample="No", num_threads=1
+    )
+    masked = shap_interaction_matrix(model, d, rows_mask=np.arange(len(d)) < 50, max_rows=20)
+    assert masked.shape == (4, 4) and np.isfinite(masked.loc["x1", "x2"])
+    none = shap_interaction_matrix(model, d, rows_mask=np.zeros(len(d), dtype=bool))
+    assert none.isna().all().all()
+
+
+def test_top_interactions_is_empty_for_a_single_feature():
+    from daisy.gbm import top_interactions
+
+    single = pd.DataFrame([[np.nan]], index=["x1"], columns=["x1"])
+    top = top_interactions(single)
+    assert top.empty
+    assert list(top.columns) == ["Feature 1", "Feature 2", "Mean |interaction|", "Share of total"]
+
+
+def test_interaction_heatmap_uses_labels_and_a_blank_diagonal():
+    from daisy.charts import interaction_heatmap_figure
+
+    matrix = pd.DataFrame([[np.nan, 0.5], [0.5, np.nan]], index=["x1", "x2"], columns=["x1", "x2"])
+    fig = interaction_heatmap_figure(matrix, {"x1": "Driver age"})
+    heat = fig.data[0]
+    assert list(heat.x) == ["Driver age", "x2"]
+    assert np.isnan(heat.z[0][0]) and heat.z[0][1] == 0.5
