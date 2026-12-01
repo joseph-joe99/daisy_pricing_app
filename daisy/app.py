@@ -33,10 +33,13 @@ from .banding import banding_guesser, bin_count, resolve_treatment, treatment_te
 from .data import DATA_DIR, demo_spec_paths, numerical_cols
 from .filters import apply_filter, filter_text
 from .gbm import (
+    INTERACTION_MAX_ROWS,
     LGBM_OBJECTIVES,
     NonPositiveResponseError,
     build_gbm,
     parameter_help,
+    shap_interaction_matrix,
+    top_interactions,
     compare_gbm_metrics,
     gbm_performance_metrics,
     DEVIANCE_OBJECTIVES,
@@ -297,6 +300,19 @@ def export_filename(
     return name + extension
 
 
+_CONTROL_ROW_CSS = (
+    ".daisy-chart-controls { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .75rem; }"
+    " .daisy-chart-controls > * { flex: 0 0 9.5rem; width: 9.5rem; min-width: 0; }"
+    " .daisy-chart-controls .shiny-input-container, .daisy-chart-controls .form-group { flex: 0 0 9.5rem; width: 9.5rem; margin-bottom: 0; }"
+)
+
+
+_STEP_BUTTONS_CSS = (
+    ".daisy-chart-steps { display: flex; gap: .5rem; margin-top: .25rem; }"
+    " .daisy-chart-steps > .btn { flex: 0 0 4.5rem; }"
+)
+
+
 def _feature_step(select_id: str):
     """Prev and Next buttons that step through a feature drop-down (in the order it lists its features)."""
     script = (
@@ -306,23 +322,23 @@ def _feature_step(select_id: str):
         "else{s.dispatchEvent(new Event('change',{bubbles:true}));}}"
     )
     return ui.div(
+        ui.tags.style(_STEP_BUTTONS_CSS),
         ui.tags.button(
             "\u2039 Prev",
             type="button",
-            class_="btn btn-default btn-sm text-nowrap px-2",
+            class_="btn btn-default btn-sm text-nowrap",
             onclick=f"daisyStepSelect('{select_id}',-1)",
             title="Previous feature",
         ),
         ui.tags.button(
             "Next \u203a",
             type="button",
-            class_="btn btn-default btn-sm text-nowrap px-2",
+            class_="btn btn-default btn-sm text-nowrap",
             onclick=f"daisyStepSelect('{select_id}',1)",
             title="Next feature",
         ),
         ui.tags.script(script),
-        class_="d-flex gap-2",
-        style="margin-top: -0.5rem;",
+        class_="daisy-chart-steps",
     )
 
 
@@ -773,27 +789,30 @@ def make_app(
                     "document.addEventListener('keydown',function(e){if(e.key!=='Enter'||!ids[e.target.id]){return;}"
                     "e.target.blur();e.target.focus();});})();"
                 ),
-                ui.layout_columns(
+                ui.div(
+                    ui.tags.style(
+                        _CONTROL_ROW_CSS,
+                    ),
                     ui.div(
+                        ui.tags.style(_STEP_BUTTONS_CSS),
                         ui.input_select("x_feature", "Feature", choices=all_cols, selected=x_default),
                         # Prev / Next step through the features in the order of the drop-down
                         ui.div(
                             ui.tags.button(
                                 "\u2039 Prev",
                                 type="button",
-                                class_="btn btn-default btn-sm text-nowrap px-2",
+                                class_="btn btn-default btn-sm text-nowrap",
                                 onclick="daisyStepFeature(-1)",
                                 title="Previous feature",
                             ),
                             ui.tags.button(
                                 "Next \u203a",
                                 type="button",
-                                class_="btn btn-default btn-sm text-nowrap px-2",
+                                class_="btn btn-default btn-sm text-nowrap",
                                 onclick="daisyStepFeature(1)",
                                 title="Next feature",
                             ),
-                            class_="d-flex gap-2",
-                            style="margin-top: -0.5rem;",
+                            class_="daisy-chart-steps",
                         ),
                         ui.tags.script(
                             "function daisyStepFeature(step){var s=document.getElementById('x_feature');"
@@ -831,7 +850,7 @@ def make_app(
                         ui.input_checkbox("show_bars", "Weight bars", True),
                         ui.input_checkbox("sigma_bars", "Sigma bars", False),
                     ),
-                    col_widths=[2, 1, 1, 1, 1, 1, 2, 2, 1],
+                    class_="daisy-chart-controls",
                 ),
                 ui.div(
                     ui.tooltip(
@@ -861,13 +880,14 @@ def make_app(
             ),
             ui.nav_panel(
                 "SHAP",
-                ui.layout_columns(
+                ui.div(
+                    ui.tags.style(_CONTROL_ROW_CSS),
                     ui.div(ui.input_select("shap_f1", "Feature 1", choices=[]), _feature_step("shap_f1")),
                     ui.input_text("shap_b1", "Banding 1", value="1"),
                     ui.input_select("shap_f2", "Feature 2", choices=["none"]),
                     ui.input_text("shap_b2", "Banding 2", value="1"),
                     ui.input_slider("shap_q", "Ribbon quantile", 0.01, 0.25, 0.05, step=0.01),
-                    col_widths=[3, 2, 3, 2, 2],
+                    class_="daisy-chart-controls",
                 ),
                 ui.card(output_widget("shap_plot", height="460px"), full_screen=True),
                 ui.card(
@@ -878,12 +898,13 @@ def make_app(
             ui.nav_panel(
                 "ALE",
                 ui.output_ui("ale_model_selector"),
-                ui.layout_columns(
+                ui.div(
+                    ui.tags.style(_CONTROL_ROW_CSS),
                     ui.div(ui.input_select("ale_feature", "Feature 1", choices=[]), _feature_step("ale_feature")),
                     ui.input_select("ale_feature2", "Feature 2", choices={"": "None"}),
                     ui.input_numeric("ale_bins", "Bins", 20, min=2, max=50),
                     ui.input_numeric("ale_sample_size", "Maximum rows", 10000, min=2, max=100000),
-                    col_widths=[4, 4, 2, 2],
+                    class_="daisy-chart-controls",
                 ),
                 ui.output_text("ale_status"),
                 ui.card(output_widget("ale_plot", height="460px"), full_screen=True),
@@ -1153,6 +1174,12 @@ def make_app(
                     ),
                     output_widget("gbm_shap_rel_plot", height="380px"),
                     ui.output_data_frame("gbm_shap_rel_table"),
+                ),
+                ui.nav_panel(
+                    "Interactions",
+                    ui.output_text("gbm_interaction_note"),
+                    output_widget("gbm_interaction_heatmap", height="460px"),
+                    ui.output_data_frame("gbm_interaction_table"),
                 ),
                 ui.nav_panel(
                     "Ratebook",
@@ -3576,6 +3603,35 @@ def make_app(
         def gbm_shap_rel_table():
             """Table behind the GBM mean SHAP chart."""
             return render.DataGrid(_show(_label_weight_column(gbm_shap_summary(), weight())), height="300px")
+
+        @reactive.calc
+        def gbm_interaction_matrix():
+            """Mean absolute SHAP interaction for each feature pair of the chosen GBM, on the filtered rows (sampled)."""
+            model = _current(gbm_models, "gbm_model")
+            return shap_interaction_matrix(model, d0, filt()["total"])
+
+        @render.text
+        def gbm_interaction_note():
+            """Note above the interaction heatmap: how many rows the interactions are taken from."""
+            if not gbm_models() or not input.gbm_model():
+                return "Build a GBM to view feature interactions."
+            rows = min(INTERACTION_MAX_ROWS, int(np.count_nonzero(filt()["total"])))
+            return (
+                f"Mean absolute SHAP interaction for each pair of features, from {rows:,} sampled filtered rows "
+                "(link scale). Larger values mean the model combines the two features more strongly."
+            )
+
+        @render_widget
+        def gbm_interaction_heatmap():
+            """Heatmap of the SHAP interaction between each pair of GBM features."""
+            matrix = gbm_interaction_matrix()
+            labels = {f: feature_label(feat_df, f) for f in matrix.index}
+            return _json_safe_figure(charts.interaction_heatmap_figure(matrix, labels))
+
+        @render.data_frame
+        def gbm_interaction_table():
+            """The strongest feature pairs of the chosen GBM, ranked by their mean absolute SHAP interaction."""
+            return render.DataGrid(_show(top_interactions(gbm_interaction_matrix(), n=15)), height="300px")
 
         @render_widget
         def gbm_rb_plot():
