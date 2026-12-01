@@ -46,7 +46,9 @@ from .gbm import (
     prediction_performance_metrics,
     score_gbm,
 )
-from .glm import GLM_OBJECTIVES, build_glm
+from .glm import GLM_OBJECTIVES, build_glm, formula_from_import, formula_to_text
+from .filedialog import pick_file
+from .glm_builder import builder_ui, feature_chips
 from .ratebook import check_ratebook_link, tabulate_model, write_ratebook_excel
 from .scoring import (
     iter_csv_chunks,
@@ -59,6 +61,8 @@ from .scoring import (
 )
 from .specs import (
     REQUIRED,
+    ensure_overlays_valid,
+    overlays_valid_features,
     feature_monotonicity,
     set_feature_monotonicity,
     feature_label,
@@ -91,6 +95,12 @@ from .overlay import (
 from .weights import WEIGHT_BASES, WEIGHT_BASIS_HELP, to_total_scale
 
 SPECIAL_COLS = {"train_test"}
+
+
+def _grid_height(reserved_px: int, minimum_px: int = 240) -> str:
+    """CSS height for a data grid that fills the window: the window height less ``reserved_px`` for the page above and
+    below the table, and never shorter than ``minimum_px``. The browser re-applies it when the window is resized."""
+    return f"max({minimum_px}px, calc(100vh - {reserved_px}px))"
 
 
 def _show(
@@ -131,6 +141,8 @@ def _validate_editor_spec(
     missing = [column for column in REQUIRED[spec_type] if column not in frame.columns]
     if missing:
         raise ValueError(f"{spec_type} specification is missing required columns: {', '.join(missing)}")
+    if spec_type == "feature":
+        frame = ensure_overlays_valid(frame)
     if spec_type in {"feature", "kpi"} and frame.empty:
         raise ValueError(f"{spec_type} specification must contain at least one row")
     if spec_type == "feature":
@@ -309,7 +321,12 @@ def _ranked_features(
     cached = _RANKING.get(id(model))
     if cached is None or cached[0] is not model:
         try:
-            order = report.importance_frame(data, model, family)["Feature"].astype(str).tolist()
+            if family == "glm":  # by feature: each feature's terms summed (the importance table lists terms)
+                contributions = model.feature_contributions(data.iloc[model.pred_rows])
+                mean_abs = contributions.abs().mean().sort_values(ascending=False)
+                order = [c.replace("glm_LP_", "") for c in mean_abs.index]
+            else:
+                order = report.importance_frame(data, model, family)["Feature"].astype(str).tolist()
         except Exception:
             order = []
         cached = (model, order)
@@ -1034,8 +1051,24 @@ def make_app(
                 class_="daisy-model-controls",
             ),
             ui.navset_card_tab(
+                ui.nav_panel("Builder", builder_ui()),
                 ui.nav_panel(
                     "Formula",
+                    ui.div(
+                        ui.tags.style(
+                            ".glm-formula-tools { flex-wrap: nowrap !important; }"
+                            ".glm-formula-tools .shiny-input-container { margin-bottom: 0; flex: 1 1 0; min-width: 0; }"
+                            ".glm-formula-tools .btn { white-space: nowrap; }"
+                        ),
+                        ui.input_file(
+                            "glm_formula_file",
+                            "Import (.txt)",
+                            accept=[".txt"],
+                            multiple=False,
+                        ),
+                        ui.download_button("glm_formula_export", "Export (.txt)", class_="mb-1"),
+                        class_="glm-formula-tools d-flex align-items-center gap-3 mb-2",
+                    ),
                     ui.input_text_area(
                         "glm_formula",
                         "GLM formula terms (Patsy/Python RHS: C(make), age * C(make), I(age ** 2), bs(age, df=4) ...)",
@@ -1045,7 +1078,17 @@ def make_app(
                     ),
                 ),
                 ui.nav_panel("Coefficients", ui.output_text("glm_stats"), ui.output_data_frame("glm_coefs")),
-                ui.nav_panel("Feature importance", ui.output_data_frame("glm_imp_table")),
+                ui.nav_panel(
+                    "Feature importance",
+                    ui.input_radio_buttons(
+                        "glm_imp_view",
+                        "Importance by",
+                        {"term": "Term", "feature": "Feature"},
+                        selected="term",
+                        inline=True,
+                    ),
+                    ui.output_data_frame("glm_imp_table"),
+                ),
                 ui.nav_panel(
                     "Lift Chart",
                     ui.input_select(
@@ -1106,14 +1149,22 @@ def make_app(
                 ui.input_text(
                     "overlay_path", "Path to cleaned CSV (In-sample data)", placeholder="/path/to/insample_data.csv"
                 ),
-                ui.input_action_button("overlay_load", "Load data", class_="btn-primary"),
+                ui.div(
+                    ui.input_action_button("overlay_browse", "Browse…"),
+                    ui.input_action_button("overlay_load", "Load data", class_="btn-primary"),
+                    class_="d-flex gap-2 mb-2",
+                ),
                 ui.output_text("overlay_data_status"),
                 ui.input_text(
                     "overlay_test_path",
                     "Path to cleaned CSV (Out-of-sample test data)",
                     placeholder="/path/to/oos_test_data.csv",
                 ),
-                ui.input_action_button("overlay_test_load", "Load test data", class_="btn-primary"),
+                ui.div(
+                    ui.input_action_button("overlay_test_browse", "Browse…"),
+                    ui.input_action_button("overlay_test_load", "Load test data", class_="btn-primary"),
+                    class_="d-flex gap-2 mb-2",
+                ),
                 ui.output_text("overlay_test_status"),
                 ui.hr(),
                 ui.h6("2. Read Model"),
@@ -1218,7 +1269,11 @@ def make_app(
                 ui.input_text(
                     "score_path", "Path to cleaned CSV (unseen data)", placeholder="/path/to/unseen_data.csv"
                 ),
-                ui.input_action_button("score_load", "Load data", class_="btn-primary"),
+                ui.div(
+                    ui.input_action_button("score_browse", "Browse…"),
+                    ui.input_action_button("score_load", "Load data", class_="btn-primary"),
+                    class_="d-flex gap-2 mb-2",
+                ),
                 ui.output_text("score_data_status"),
                 ui.hr(),
                 ui.h6("2. Model"),
@@ -1410,7 +1465,7 @@ def make_app(
         def spec_feature_grid():
             """Editable grid of the feature specification, refreshed when the specifications are applied."""
             spec_version()
-            return render.DataGrid(feat_df, editable=True, height="500px")
+            return render.DataGrid(feat_df, editable=True, height=_grid_height(355))
 
         @render.ui
         def spec_kpi_editor():
@@ -2069,12 +2124,15 @@ def make_app(
             )
         def _chart_settings_for(feature: str, own_banding):
             """(banding, minimum, maximum, bins) for a SHAP feature: the Charts settings when it is the feature chosen
-            in Charts, otherwise its own banding box with no minimum, maximum or bins."""
+            in Charts; otherwise its own banding box with the minimum, maximum and bins from its specification, as the
+            1-way chart uses for a feature not chosen in Charts."""
             if feature and feature == input.x_feature():
                 banding = (input.x_banding() or "").strip()
                 minimum, maximum, bins = _chart_limits()
                 return (banding if numeric_or_none(banding) is not None else "0"), minimum, maximum, bins
-            return (own_banding or "0"), None, None, None
+            applied = feature_treatment_spec(feat_df, feature) or {} if feature else {}
+            minimum, maximum = spec_chart_limits(feat_df, feature) if feature else (None, None)
+            return (own_banding or "0"), minimum, maximum, applied.get("bins")
 
         @render.ui
         def x_monotone_label():
@@ -2307,7 +2365,18 @@ def make_app(
                     shap_pairs = list(combinations(shap_features[: two_way_top()], 2))
                     extra_sections.append(
                         lambda mask, m=shap_model, n=shap_note, q=quantile, fs=shap_features, pr=shap_pairs: report.shap_section(
-                            full, m, fs, feat_df, weight(), mask, quantile=q, note=n, pairs=pr
+                            full,
+                            m,
+                            fs,
+                            feat_df,
+                            weight(),
+                            mask,
+                            quantile=q,
+                            note=n,
+                            pairs=pr,
+                            selected_feature=input.x_feature(),
+                            selected_banding=input.x_banding() or "0",
+                            selected_limits=_chart_limits(),
                         )
                     )
 
@@ -2391,9 +2460,15 @@ def make_app(
             f: str,
             current: str,
         ):
-            """Banding guess for a SHAP feature: from its values when numeric, otherwise 0."""
+            """Banding for a SHAP feature: its specification's banding when numeric (0 when it has bins), else a guess
+            from its values; 0 for a non-numeric feature."""
             s = d0[f]
-            return banding_guesser(s) if pd.api.types.is_numeric_dtype(s) else 0
+            if not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+                return 0
+            if (feature_treatment_spec(feat_df, f) or {}).get("bins"):
+                return 0
+            configured = numeric_or_none(feature_lookup(feat_df, f).get("banding"))
+            return configured if configured else banding_guesser(s)
 
         @reactive.effect
         @reactive.event(input.shap_f1)
@@ -2521,14 +2596,28 @@ def make_app(
         @render.data_frame
         def data_view():
             """Filterable grid of the first 2,000 rows of the data."""
-            return render.DataGrid(_show(dfull().head(2000)), filters=True, height="650px")
+            return render.DataGrid(_show(dfull().head(2000)), filters=True, height=_grid_height(250))
 
         @render.data_frame
         def col_summary():
             """Summary table of every data column."""
-            return render.DataGrid(_show(column_summary(dfull())), height="650px")
+            return render.DataGrid(_show(column_summary(dfull())), height=_grid_height(250))
 
         # ---------------- GLMs
+        @render.ui
+        def glm_builder_chips():
+            """The features the GLM builder offers: the modelling-valid features of the feature specification (the
+            same list the GBM defaults and the Non-modelled features use), without the response and weight."""
+            features = []
+            for c in _gbm_features_from_spec(feat_df, all_cols, response(), weight()):
+                s = d0[c]
+                if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+                    features.append((c, feature_label(feat_df, c), "numeric"))
+                else:  # a categorical feature: its levels, for the reference and level pickers (first 300 shown)
+                    levels = sorted(pd.unique(s.dropna()), key=str)[:300]
+                    features.append((c, feature_label(feat_df, c), "categorical", levels))
+            return feature_chips(features)
+
         def _fit_glm(
             positive_only: bool,
         ):
@@ -2606,17 +2695,20 @@ def make_app(
 
         @render.data_frame
         def glm_imp_table():
-            """Feature importance of the chosen GLM: the mean absolute linear-predictor contribution, scaled by 100."""
+            """Importance of the chosen GLM: the mean absolute linear-predictor contribution, scaled by 100. By term (the
+            default), each term is its own row, so an interaction is shown separately. By feature, each feature's terms
+            are summed, so an interaction counts towards each feature it uses."""
             m = _current(glm_models, "glm_model")
-            fc = m.feature_contributions(d0.iloc[m.pred_rows])
-            imp = fc.abs().mean().sort_values(ascending=False) * 100
-            return render.DataGrid(
-                _show(
-                    pd.DataFrame(
-                        {"feature": [c.replace("glm_LP_", "") for c in imp.index], "mean |LP| x 100": imp.values}
-                    )
+            if input.glm_imp_view() == "feature":
+                fc = m.feature_contributions(d0.iloc[m.pred_rows])
+                imp = fc.abs().mean().sort_values(ascending=False) * 100
+                frame = pd.DataFrame(
+                    {"feature": [c.replace("glm_LP_", "") for c in imp.index], "mean |LP| x 100": imp.values}
                 )
-            )
+            else:
+                imp = m.term_importance(d0.iloc[m.pred_rows])
+                frame = pd.DataFrame({"term": imp.index, "mean |LP| x 100": imp.values})
+            return render.DataGrid(_show(frame))
 
         @render_widget
         def glm_lift_plot():
@@ -2654,6 +2746,13 @@ def make_app(
         @render.data_frame
         def glm_metrics_table():
             """Performance metrics of the chosen GLM for the current filter."""
+            model = _current(glm_models, "glm_model")
+            metrics = model_performance_metrics(d0, model, rows_mask=filt()["total"])
+            return render.DataGrid(_show(metrics), height="200px")
+
+        @render.data_frame
+        def glm_builder_metrics():
+            """The Builder's metrics: the same performance metrics as the Metrics tab, for the chosen GLM."""
             model = _current(glm_models, "glm_model")
             metrics = model_performance_metrics(d0, model, rows_mask=filt()["total"])
             return render.DataGrid(_show(metrics), height="200px")
@@ -2752,6 +2851,31 @@ def make_app(
                     t, str(Path(tmp) / "rb.xlsx"), glm.name, weight_basis=glm.weight_basis, weight=glm.weight
                 )
                 yield Path(path).read_bytes()
+
+        @render.download_button(filename="glm_formula.txt")
+        def glm_formula_export():
+            """Download the GLM formula as text: one term per line."""
+            yield formula_to_text(input.glm_formula() or "")
+
+        @reactive.effect
+        @reactive.event(input.glm_formula_file)
+        def _import_glm_formula():
+            """Load a formula from a text file (one term per line) into the Formula box."""
+            files = input.glm_formula_file()
+            if not files:
+                return
+            try:
+                text = Path(files[0]["datapath"]).read_text(encoding="utf-8-sig")
+                formula = formula_from_import(text)
+            except (ValueError, UnicodeDecodeError) as e:
+                ui.notification_show(f"Could not import the formula: {e}", type="warning")
+                return
+            ui.update_text_area("glm_formula", value=formula)
+            ui.notification_show(
+                "Formula imported into the Formula tab. The Builder does not read imported text, so its "
+                "terms are not changed.",
+                type="message",
+            )
 
         @render.download_button(filename="daisy_glm_predictions.csv")
         def glm_predictions_download():
@@ -3214,6 +3338,18 @@ def make_app(
             return train, test
 
         @reactive.effect
+        @reactive.event(input.overlay_browse, ignore_init=True)
+        async def _overlay_browse_data():
+            """Pick the in-sample CSV with a file dialog and fill in its path."""
+            await _browse_csv_into("overlay_path", "Choose the in-sample CSV")
+
+        @reactive.effect
+        @reactive.event(input.overlay_test_browse, ignore_init=True)
+        async def _overlay_browse_test_data():
+            """Pick the out-of-sample test CSV with a file dialog and fill in its path."""
+            await _browse_csv_into("overlay_test_path", "Choose the out-of-sample test CSV")
+
+        @reactive.effect
         @reactive.event(input.overlay_test_load, ignore_init=True)
         async def _overlay_load_test_data():
             """Load the out-of-sample test CSV named on the Overlays tab."""
@@ -3296,10 +3432,16 @@ def make_app(
             model,
         ):
             """(modelled features, non-modelled features): the base model's features, then the other columns of the
-            data (without the response, weight and train_test)."""
-            modelled = _ranked_features(d0, model, family, model_features(family, model))  # most important first
+            data (without the response, weight and train_test). Only features the feature specification marks
+            overlays_valid = feature are offered, since the suggestions are calculated on those alone."""
+            valid = overlays_valid_features(feat_df)
+            modelled = [
+                f
+                for f in _ranked_features(d0, model, family, model_features(family, model))  # most important first
+                if f in valid
+            ]
             excluded = {response(), weight(), *NOT_NON_MODELLED}
-            others = [c for c in d0.columns if c not in set(modelled) and c not in excluded]
+            others = [c for c in d0.columns if c in valid and c not in set(modelled) and c not in excluded]
             return modelled, others
 
         @reactive.effect
@@ -3348,7 +3490,9 @@ def make_app(
             modelled, others = overlay_feature_groups(family, model)
             features = modelled + others
             if not features:
-                ui.notification_show("The base model has no features in this data.", type="warning")
+                ui.notification_show(
+                    "No features are marked overlays_valid = feature in the feature specification.", type="warning"
+                )
                 return
             response_name = response_for(family, model)
             try:
@@ -4121,6 +4265,21 @@ def make_app(
                 ui.update_radio_buttons("score_source", selected="app")
             elif count == 0 and current == "app":
                 ui.update_radio_buttons("score_source", selected="gbm_pkl")
+
+        async def _browse_csv_into(input_id: str, title: str):
+            """Open a file dialog on the host computer and put the chosen path in the text box ``input_id``.
+
+            The dialog blocks until it is closed, so it runs in a worker thread and other sessions keep responding.
+            """
+            path = await asyncio.to_thread(pick_file, title)
+            if path:
+                ui.update_text(input_id, value=path)
+
+        @reactive.effect
+        @reactive.event(input.score_browse, ignore_init=True)
+        async def _score_browse_data():
+            """Pick the scoring CSV with a file dialog and fill in its path."""
+            await _browse_csv_into("score_path", "Choose the unseen-data CSV")
 
         async def read_csv_path(path: str) -> pd.DataFrame:
             """Read a cleaned CSV in chunks, showing progress; raises if the file is empty or unreadable."""
