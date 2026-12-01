@@ -32,6 +32,8 @@ from daisy.gbm import (
 )
 from daisy.ratebook import _grid, check_ratebook_link
 from daisy.weights import zero_weight_predictions
+from daisy.specs import ensure_overlays_valid, overlays_valid_features, specification_template
+from daisy.tuning import SEARCH_SPACE, tune_gbm, validation_split
 
 
 @pytest.fixture(scope="module")
@@ -2782,3 +2784,425 @@ def test_chart_feature_choices_group_modelled_and_non_modelled_columns():
     assert list(choices) == ["Modelled", "Non-modelled"]
     assert choices["Modelled"] == {"age": "age"}
     assert choices["Non-modelled"] == {"brand": "brand"}
+
+
+# ---- GLM builder (formula builder and text formulas) ----
+
+def _glm_data(n=400, seed=1):
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame(
+        {
+            "claims": rng.poisson(0.3, n).astype(float),
+            "N": np.ones(n),
+            "driver age": rng.uniform(18, 80, n),
+            "vehicle_km": rng.uniform(1000, 30000, n),
+            "make": pd.Categorical(rng.choice(["a", "b", "c"], n)),
+            "region": pd.Categorical(rng.choice(["north", "south"], n)),
+        }
+    )
+
+
+# The Patsy text the builder emits for each term type and interaction operator.
+FORMULAS = [
+    "make",
+    "C(make)",
+    "bs(vehicle_km, df=4)",
+    "cr(vehicle_km, df=4)",
+    "cc(vehicle_km, df=4)",
+    "vehicle_km + I(vehicle_km ** 2)",
+    "np.log(vehicle_km)",
+    "np.sqrt(vehicle_km)",
+    "I(vehicle_km ** 2)",
+    "center(vehicle_km)",
+    "np.clip(vehicle_km, 2000, 25000)",
+    "np.maximum(vehicle_km, 2000)",
+    "np.minimum(vehicle_km, 25000)",
+    'Q("driver age")',
+    'bs(Q("driver age"), df=3)',
+    "(C(make)) : (C(region))",
+    "(C(make)) * (C(region))",
+    "(C(make)) / (C(region))",
+    "(C(make)) : (bs(vehicle_km, df=4))",
+]
+
+
+@pytest.mark.parametrize("formula", FORMULAS)
+def test_builder_formula_terms_fit(formula):
+    d = _glm_data()
+    model = build_glm(d, "claims", "N", f"C(region) + {formula}", objective="poisson")
+    assert np.isfinite(model.fit.deviance)
+
+
+@pytest.mark.parametrize("formula", ["0 + make", "0 + C(make) + vehicle_km"])
+def test_no_intercept_prefix_fits(formula):
+    d = _glm_data()
+    model = build_glm(d, "claims", "N", formula, objective="poisson")
+    assert "(Intercept)" not in list(model.fit.columns)
+
+
+def test_term_importance_lists_an_interaction_as_its_own_term():
+    d = _glm_data()
+    model = build_glm(d, "claims", "N", "C(region) + C(make) + C(make):C(region)", objective="poisson")
+    imp = model.term_importance(d.iloc[model.pred_rows])
+    assert any(":" in term for term in imp.index)
+    assert len(imp) == len(model.design.terms)
+    assert list(imp.values) == sorted(imp.values, reverse=True)
+    # the interaction is not counted again inside the main-effect rows: each term's own mean |contribution| x 100
+    tc = model.term_contributions(d.iloc[model.pred_rows])
+    assert np.isclose(imp.iloc[0], (tc.abs().mean() * 100).max())
+
+
+# The Patsy the builder writes for a categorical term with selected levels.
+CATEGORICAL_FORMULAS = [
+    "C(np.where(np.isin(make, ['a', 'c']), make, '(other)'), Treatment('a'))",  # selected levels
+]
+
+
+@pytest.mark.parametrize("formula", CATEGORICAL_FORMULAS)
+def test_builder_categorical_reference_and_levels_fit_and_predict(formula):
+    d = _glm_data()
+    model = build_glm(d, "claims", "N", formula, objective="poisson")
+    assert np.isfinite(model.fit.deviance)
+    new = d.iloc[:50]
+    assert np.isfinite(model.predict(new)).all()
+
+
+def test_selected_levels_give_each_selected_level_its_own_coefficient():
+    d = _glm_data()
+    formula = "C(np.where(np.isin(make, ['a', 'c']), make, '(other)'), Treatment('a'))"
+    model = build_glm(d, "claims", "N", formula, objective="poisson")
+    # a is the baseline; c has its own coefficient; b (not selected) is grouped with the other levels
+    terms = [name.rsplit("[T.", 1)[1].rstrip("]") for name in model.fit.columns if "[T." in name]
+    assert terms == ["(other)", "c"]
+
+
+BUILT_FORMULA = (
+    "# a comment\n"
+    "I(np.clip(vehicle_km, 2000, 25000)) +\n"
+    "C(np.where(np.isin(make, ['a', 'c']), make, '(other)'), Treatment('a')) +\n"
+    "bs(Q('driver age'), df=3)"
+)
+
+
+def test_formula_terms_split_at_top_level_plus_only():
+    from daisy.glm import formula_terms
+
+    terms = formula_terms(BUILT_FORMULA)
+    assert terms == [
+        "I(np.clip(vehicle_km, 2000, 25000))",
+        "C(np.where(np.isin(make, ['a', 'c']), make, '(other)'), Treatment('a'))",
+        "bs(Q('driver age'), df=3)",
+    ]
+
+
+def test_formula_text_round_trip_gives_the_same_formula():
+    from daisy.glm import formula_from_import, formula_terms, formula_to_text
+
+    exported = formula_to_text(BUILT_FORMULA)
+    assert exported.splitlines()[0].endswith(" +")
+    assert len(exported.splitlines()) == 3
+    assert formula_terms(formula_from_import(exported)) == formula_terms(BUILT_FORMULA)
+
+
+def test_text_formula_import_keeps_terms_and_drops_comments():
+    from daisy.glm import formula_from_import, formula_terms
+
+    assert formula_terms(formula_from_import(BUILT_FORMULA)) == formula_terms(BUILT_FORMULA)
+
+
+def test_one_term_per_line_without_plus_signs_is_read():
+    from daisy.glm import formula_terms
+
+    assert formula_terms("I(np.clip(driver_age, 18, 75))\nC(policy_type)\nbs(year, df=5)\n") == [
+        "I(np.clip(driver_age, 18, 75))",
+        "C(policy_type)",
+        "bs(year, df=5)",
+    ]
+
+
+def test_empty_import_is_rejected():
+    from daisy.glm import formula_from_import
+
+    with pytest.raises(ValueError):
+        formula_from_import("# only a comment\n\n")
+
+
+# ---- Overlays: overlays_valid specification column ----
+
+def test_template_has_overlays_valid_next_to_modelling_valid():
+    template = specification_template(pd.DataFrame({"age": [1], "train_test": ["train"]}), "feature")
+    columns = list(template.columns)
+    assert columns.index("overlays_valid") == columns.index("modelling_valid") + 1
+    assert template.loc[template["feature"] == "age", "overlays_valid"].tolist() == ["feature"]
+    assert template.loc[template["feature"] == "train_test", "overlays_valid"].tolist() == [""]
+
+
+def test_missing_column_is_copied_from_modelling_valid():
+    spec = pd.DataFrame({"feature": ["a", "b"], "modelling_valid": ["feature", ""], "min": "", "max": "",
+                         "base_level": "", "interaction_grouping": ""})
+    out = ensure_overlays_valid(spec)
+    assert list(out.columns).index("overlays_valid") == list(out.columns).index("modelling_valid") + 1
+    assert out["overlays_valid"].tolist() == ["feature", ""]
+
+
+def test_overlays_valid_features_only_lists_marked_rows():
+    spec = pd.DataFrame({"feature": ["a", "b", "c"], "overlays_valid": ["feature", "", " Feature "]})
+    assert overlays_valid_features(spec) == {"a", "c"}
+
+
+def test_overlays_valid_features_empty_without_column():
+    assert overlays_valid_features(pd.DataFrame({"feature": ["a"]})) == set()
+
+
+def test_loaded_feature_spec_gets_overlays_valid(tmp_path):
+    path = tmp_path / "spec.csv"
+    pd.DataFrame({"feature": ["a"], "base_level": [""], "min": [""], "max": [""], "interaction_grouping": [""],
+                  "modelling_valid": ["feature"]}).to_csv(path, index=False)
+    loaded = load_specification(None, str(path), "feature")
+    assert loaded["overlays_valid"].tolist() == ["feature"]
+
+
+def test_bundled_spec_marks_same_features_as_modelling_valid():
+    from daisy.data import DATA_DIR
+
+    spec = pd.read_csv(DATA_DIR / "insurance_feature_spec.csv", dtype=str, keep_default_na=False)
+    assert (spec["overlays_valid"] == spec["modelling_valid"]).all()
+
+
+# ---- GBM hyperparameter tuning ----
+
+def _tuning_data(n=600, seed=0):
+    rng = np.random.default_rng(seed)
+    x1 = rng.uniform(0, 10, n)
+    x2 = rng.integers(0, 4, n).astype(float)
+    mu = np.exp(-2 + 0.1 * x1 + 0.3 * x2)
+    y = rng.poisson(mu).astype(float)
+    tt = (rng.random(n) < 0.25).astype(int)
+    return pd.DataFrame({"y": y, "N": np.ones(n), "x1": x1, "x2": x2, "train_test": tt})
+
+
+def test_validation_split_leaves_out_test_rows_and_is_seeded():
+    d = _tuning_data()
+    first = validation_split(d, seed=3, holdout=0.2)
+    again = validation_split(d, seed=3, holdout=0.2)
+    assert len(first) == int((d["train_test"] == 0).sum())
+    assert first["train_test"].isin([0, 1]).all()
+    assert first["train_test"].equals(again["train_test"])
+    assert 0 < first["train_test"].mean() < 0.4
+
+
+def test_validation_split_rejects_bad_share_and_no_training_rows():
+    d = _tuning_data()
+    with pytest.raises(ValueError):
+        validation_split(d, seed=1, holdout=1.5)
+    with pytest.raises(ValueError):
+        validation_split(d.assign(train_test=1), seed=1, holdout=0.2)
+
+
+def test_tune_gbm_returns_settings_in_range_and_no_worse_than_baseline():
+    d = _tuning_data()
+    baseline = {
+        "objective": "poisson",
+        "num_iterations": 200,
+        "early_stopping_round": 20,
+        "learning_rate": 0.1,
+        "num_leaves": 5,
+        "min_data_in_leaf": 20,
+        "bagging_fraction": 0.75,
+        "feature_fraction": 1.0,
+        "lambda_l1": 0.0,
+        "lambda_l2": 0.0,
+    }
+    result = tune_gbm(d, "y", "N", ["x1", "x2"], baseline, n_trials=4, seed=1, holdout=0.2)
+    assert result.n_trials == 4
+    assert len(result.trials) == 4
+    assert result.best_value <= result.baseline_value
+    for name, (kind, low, high, _) in SEARCH_SPACE.items():
+        value = result.best_params[name]
+        if kind == "choice":
+            assert value in low, name
+            continue
+        assert low <= value <= high, name
+        assert isinstance(value, int) == (kind == "int"), name
+    # the searched trials respect the leaf cap; trial 1 is the starting settings, which are kept as given
+    searched = result.trials.iloc[1:]
+    capped = searched[searched["max_depth"] != -1]
+    assert (capped["num_leaves"] <= 2 ** capped["max_depth"]).all()
+    assert result.validation_rows > 0 and result.training_rows > 0
+
+
+def _bundle(path):
+    """(record, trials csv text, plot html) from a saved tuning zip."""
+    import json
+    import zipfile
+
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        assert names == {"best_params.json", "trials.csv", "validation_loss.html"}, names
+        record = json.loads(z.read("best_params.json").decode("utf-8"))
+        return record, z.read("trials.csv").decode("utf-8"), z.read("validation_loss.html").decode("utf-8")
+
+
+BASELINE = {
+    "objective": "poisson",
+    "num_iterations": 200,
+    "early_stopping_round": 20,
+    "learning_rate": 0.1,
+    "num_leaves": 5,
+    "min_data_in_leaf": 20,
+    "bagging_fraction": 0.75,
+    "feature_fraction": 1.0,
+    "lambda_l1": 0.0,
+    "lambda_l2": 0.0,
+    "max_depth": -1,
+}
+
+
+def test_random_search_and_custom_ranges_are_respected(tmp_path):
+    from daisy.tuning import resolve_space
+
+    d = _tuning_data()
+    ranges = {"learning_rate": (0.05, 0.1), "num_leaves": (4, 8), "max_depth": [3, 4]}
+    result = tune_gbm(d, "y", "N", ["x1", "x2"], BASELINE, n_trials=4, seed=2, method="random", ranges=ranges,
+                      save_dir=tmp_path)
+    assert result.method == "random" and result.stop_reason == "finished"
+    assert 0.05 <= result.best_params["learning_rate"] <= 0.1
+    assert result.best_params["max_depth"] in (3, 4, -1) or result.best_params["max_depth"] == BASELINE["max_depth"]
+    space = resolve_space(ranges)
+    assert space["num_leaves"][1:3] == (4, 8)
+    record, _, _ = _bundle(result.saved_to)
+    assert record["stop_reason"] == "finished" and record["best_params"]
+
+
+def test_bad_ranges_are_rejected():
+    from daisy.tuning import resolve_space
+
+    with pytest.raises(ValueError):
+        resolve_space({"learning_rate": (0.2, 0.1)})
+    with pytest.raises(ValueError):
+        resolve_space({"bagging_fraction": (0.5, 1.5)})
+    with pytest.raises(ValueError):
+        resolve_space({"not_a_setting": (1, 2)})
+    with pytest.raises(ValueError):
+        resolve_space({"max_depth": []})
+
+
+def test_timeout_stops_the_search_and_saves_the_best(tmp_path):
+    d = _tuning_data(n=3000)
+    result = tune_gbm(d, "y", "N", ["x1", "x2"], BASELINE, n_trials=500, seed=1, timeout=0.5, save_dir=tmp_path)
+    assert result.stop_reason == "timeout"
+    assert result.n_trials < 500
+    record, _, _ = _bundle(result.saved_to)
+    assert record["stop_reason"] == "timeout"
+    assert record["best_params"] == result.best_params
+
+
+def test_crash_keeps_the_best_so_far_and_saves_it(tmp_path, monkeypatch):
+    import daisy.tuning as tuning
+
+    calls = {"n": 0}
+    real = tuning.build_gbm
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] >= 3:
+            raise KeyError("simulated crash")  # not a caught trial error, so the search itself stops
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tuning, "build_gbm", flaky)
+    result = tune_gbm(_tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=10, seed=1, save_dir=tmp_path)
+    assert result.stop_reason == "error"
+    assert "simulated crash" in result.error
+    assert result.best_params
+    record, _, _ = _bundle(result.saved_to)
+    assert record["stop_reason"] == "error" and record["best_params"] == result.best_params
+
+
+def test_no_save_when_save_dir_is_none(tmp_path):
+    result = tune_gbm(_tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=2, seed=1, save_dir=None)
+    assert result.saved_to is None
+
+
+def test_read_best_parameters_from_json_zip_and_plain_settings(tmp_path):
+    import json
+    import zipfile
+
+    from daisy.tuning import read_best_parameters
+
+    best = {"learning_rate": 0.03, "num_leaves": 12, "max_depth": 4}
+    record = {"stop_reason": "finished", "best_params": best}
+
+    as_json = tmp_path / "best.json"
+    as_json.write_text(json.dumps(record), encoding="utf-8")
+    assert read_best_parameters(as_json) == best
+
+    as_zip = tmp_path / "run.zip"
+    with zipfile.ZipFile(as_zip, "w") as z:
+        z.writestr("best_params.json", json.dumps(record))
+    assert read_best_parameters(as_zip) == best
+
+    plain = tmp_path / "plain.json"
+    plain.write_text(json.dumps(best), encoding="utf-8")
+    assert read_best_parameters(plain) == best
+
+
+def test_read_best_parameters_rejects_files_without_settings(tmp_path):
+    import json
+    import zipfile
+
+    from daisy.tuning import read_best_parameters
+
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps({"best_params": {}}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        read_best_parameters(empty)
+
+    no_json = tmp_path / "other.zip"
+    with zipfile.ZipFile(no_json, "w") as z:
+        z.writestr("trials.csv", "trial\n1\n")
+    with pytest.raises(ValueError):
+        read_best_parameters(no_json)
+
+
+def test_stop_request_saves_the_best_so_far(tmp_path):
+    from daisy.tuning import request_stop
+
+    run_id = "test-stop-run"
+
+    def stop_after_two(count):
+        if count >= 2:
+            request_stop(run_id)
+
+    result = tune_gbm(_tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=50, seed=1, save_dir=tmp_path,
+                      on_trial=stop_after_two, run_id=run_id)
+    assert result.stop_reason == "cancelled"
+    assert result.n_trials < 50
+    assert result.best_params
+    record, _, _ = _bundle(result.saved_to)
+    assert record["stop_reason"] == "cancelled"
+    assert not list(tmp_path.glob("*_checkpoint.json"))
+
+
+def test_keyboard_interrupt_saves_the_best_so_far(tmp_path, monkeypatch):
+    import daisy.tuning as tuning
+
+    calls = {"n": 0}
+    real = tuning.build_gbm
+
+    def interrupted(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] >= 3:
+            raise KeyboardInterrupt
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tuning, "build_gbm", interrupted)
+    result = tune_gbm(_tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=10, seed=1, save_dir=tmp_path)
+    assert result.stop_reason == "interrupted"
+    record, _, _ = _bundle(result.saved_to)
+    assert record["best_params"] == result.best_params
+
+
+def test_stop_all_runs_with_nothing_running_returns_zero():
+    from daisy.tuning import stop_all_runs
+
+    assert stop_all_runs(wait=0.1) == 0

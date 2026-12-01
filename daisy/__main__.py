@@ -48,7 +48,15 @@ def serve(
     if launch_browser:  # opened here because a browser cannot open the listening address 0.0.0.0 on every system
         threading.Timer(1.5, webbrowser.open, args=(f"{scheme}://{address}:{port}",)).start()
     extra = {"ssl_certfile": ssl_certfile, "ssl_keyfile": ssl_keyfile} if ssl_certfile else {}
-    run_app(app, host=host, port=port, launch_browser=False, **extra)
+    try:
+        run_app(app, host=host, port=port, launch_browser=False, **extra)
+    finally:
+        # Ctrl+C or any shutdown: stop any tuning still running and save its best settings before exiting
+        from .tuning import stop_all_runs
+
+        stopped = stop_all_runs()
+        if stopped:
+            print(f"Stopped {stopped} tuning run(s); their best settings were saved to the tuning_results folder.", flush=True)
 
 
 if __name__ == "__main__":

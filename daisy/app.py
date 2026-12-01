@@ -5,6 +5,9 @@ Use your data:  from daisy.app import make_app; app = make_app(my_dataframe, sta
 """
 from __future__ import annotations
 import asyncio
+import threading
+import time
+import uuid
 import os
 import re
 import subprocess
@@ -20,6 +23,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from shiny import App, reactive, render, req, ui
+from shiny.session import get_current_session
 from shiny.types import SilentCancelOutputException, SilentException
 from shinywidgets import output_widget, render_widget
 
@@ -49,6 +53,7 @@ from .gbm import (
 from .glm import GLM_OBJECTIVES, build_glm, formula_from_import, formula_to_text
 from .filedialog import pick_file
 from .glm_builder import builder_ui, feature_chips
+from .tuning import SEARCH_SPACE, read_best_parameters, request_stop, trials_figure, tune_gbm
 from .ratebook import check_ratebook_link, tabulate_model, write_ratebook_excel
 from .scoring import (
     iter_csv_chunks,
@@ -95,6 +100,80 @@ from .overlay import (
 from .weights import WEIGHT_BASES, WEIGHT_BASIS_HELP, to_total_scale
 
 SPECIAL_COLS = {"train_test"}
+
+
+# GBM settings the Tuning tab changes, and the GBMs tab input each one is set through
+TUNED_GBM_INPUTS = {
+    "max_depth": "gbm_depth",
+    "learning_rate": "gbm_lr",
+    "num_leaves": "gbm_leaves",
+    "min_data_in_leaf": "gbm_min_data",
+    "bagging_fraction": "gbm_row_sample",
+    "feature_fraction": "gbm_col_sample",
+    "lambda_l1": "gbm_l1",
+    "lambda_l2": "gbm_l2",
+}
+TUNED_INT_SETTINGS = {"max_depth", "num_leaves", "min_data_in_leaf"}
+METHOD_LABELS = {"tpe": "Bayesian (TPE)", "random": "Random search"}
+TUNING_LABELS = {
+    "max_depth": "Max depth",
+    "learning_rate": "Learning rate",
+    "num_leaves": "Num leaves",
+    "min_data_in_leaf": "Min data in leaf",
+    "bagging_fraction": "Row sample rate",
+    "feature_fraction": "Column sample rate",
+    "lambda_l1": "lambda_l1",
+    "lambda_l2": "lambda_l2",
+}
+
+
+def _tuning_range_ui():
+    """The search ranges as one aligned grid: a label column, then the low and high inputs (and, for depth, the
+    no-limit choice). The defaults come from the search space."""
+    header = [ui.tags.span("", class_="tune-range-head")]
+    header += [ui.tags.span(text, class_="tune-range-head") for text in ("Low", "High", "")]
+    cells = list(header)
+    for name, (kind, low, high, _log) in SEARCH_SPACE.items():
+        cells.append(ui.tags.span(TUNING_LABELS[name], class_="tune-range-label"))
+        if kind == "choice":
+            depths = [d for d in low if d >= 1]
+            cells.append(
+                ui.input_numeric(f"gbm_range_{name}_low", None, min(depths), min=1, max=50, width="100%")
+            )
+            cells.append(
+                ui.input_numeric(f"gbm_range_{name}_high", None, max(depths), min=1, max=50, width="100%")
+            )
+            cells.append(ui.input_checkbox(f"gbm_range_{name}_unlimited", "No limit (-1)", -1 in low))
+        else:
+            step = 1 if kind == "int" else 0.01
+            cells.append(ui.input_numeric(f"gbm_range_{name}_low", None, low, step=step, width="100%"))
+            cells.append(ui.input_numeric(f"gbm_range_{name}_high", None, high, step=step, width="100%"))
+            cells.append(ui.tags.span(""))
+    style = ui.tags.style(
+        ".tune-range-grid { display: grid; grid-template-columns: 9.5rem 6rem 6rem 9rem; column-gap: .5rem;"
+        " row-gap: 0; align-items: center; }"
+        ".tune-range-grid .form-group, .tune-range-grid .shiny-input-container { margin-bottom: 0; }"
+        ".tune-range-grid .checkbox, .tune-range-grid .form-check { margin: 0; }"
+        ".tune-range-grid input[type=number] { height: 2rem; padding: .15rem .4rem; }"
+        ".tune-range-label { font-weight: 600; font-size: .9rem; }"
+        ".tune-range-head { font-size: .75rem; color: #6c757d; text-transform: uppercase; }"
+    )
+    return [style, ui.div(ui.div(*cells, class_="tune-range-grid"), style="overflow-x: auto;")]
+
+
+def _tuning_ranges_from_inputs(input) -> dict:
+    """The search ranges the user set on the Tuning tab, in the form ``tune_gbm`` takes."""
+    ranges = {}
+    for name, (kind, _low, _high, _log) in SEARCH_SPACE.items():
+        if kind == "choice":
+            lo, hi = int(input[f"gbm_range_{name}_low"]()), int(input[f"gbm_range_{name}_high"]())
+            depths = [d for d in range(lo, hi + 1) if d >= 1]
+            if input[f"gbm_range_{name}_unlimited"]():
+                depths = [-1] + depths
+            ranges[name] = depths
+        else:
+            ranges[name] = (float(input[f"gbm_range_{name}_low"]()), float(input[f"gbm_range_{name}_high"]()))
+    return ranges
 
 
 def _grid_height(reserved_px: int, minimum_px: int = 240) -> str:
@@ -843,78 +922,87 @@ def make_app(
         "GBMs",
         ui.layout_sidebar(
             ui.sidebar(
-                ui.div(
-                    ui.input_checkbox_group(
-                        "gbm_features",
-                        "Features",
-                        choices={
-                            c: c
-                            for c in _gbm_features_from_spec(
-                                feat_df, all_cols, starting_response or "", starting_weight
-                            )
-                        },
-                        selected=default_features(starting_response or ""),
+                ui.accordion(
+                    ui.accordion_panel("Modelling features", 
+                        ui.div(
+                            ui.input_checkbox_group(
+                                "gbm_features",
+                                "Features",
+                                choices={
+                                    c: c
+                                    for c in _gbm_features_from_spec(
+                                        feat_df, all_cols, starting_response or "", starting_weight
+                                    )
+                                },
+                                selected=default_features(starting_response or ""),
+                            ),
+                            style="max-height: 300px; overflow-y: auto;",
+                        ),
+                        ui.tooltip(
+                            ui.input_select(
+                                "gbm_offset", "Offset (expected total column)", ["no offset"] + num_cols
+                            ),
+                            parameter_help("offset (init_score)"),
+                        ),
+                        _weight_basis_select("gbm_weight_basis"),
+                        ui.div(
+                            ui.input_checkbox_group(
+                                "gbm_monotone", "Monotonicity constraints", choices=monotone_choices, selected=monotone_features
+                            ),
+                            ui.output_ui("gbm_monotone_note"),
+                            style="max-height: 300px; overflow-y: auto;",
+                        ),
+                        ui.tooltip(
+                            ui.input_selectize(
+                                "gbm_groups",
+                                "Interaction groups (blank = all may interact)",
+                                choices=interaction_groups,
+                                multiple=True,
+                            ),
+                            parameter_help("interaction_groups"),
+                        ),
                     ),
-                    style="max-height: 300px; overflow-y: auto;",
-                ),
-                ui.tooltip(
-                    ui.input_select("gbm_objective", "Objective", list(LGBM_OBJECTIVES), selected="gamma"),
-                    parameter_help("objective"),
-                ),
-                ui.tooltip(
-                    ui.input_numeric("gbm_tweedie_p", "Tweedie variance power", 1.5, min=1.01, max=1.99, step=0.05),
-                    parameter_help("tweedie_variance_power"),
-                ),
-                ui.tooltip(ui.input_numeric("gbm_rounds", "Max trees", 1000, min=1), parameter_help("num_iterations")),
-                ui.tooltip(
-                    ui.input_numeric("gbm_early", "Early stopping rounds", 50, min=0),
-                    parameter_help("early_stopping_round"),
-                ),
-                ui.tooltip(
-                    ui.input_numeric("gbm_lr", "Learning rate", 0.05, min=0.001, step=0.01),
-                    parameter_help("learning_rate"),
-                ),
-                ui.tooltip(ui.input_numeric("gbm_leaves", "Num leaves", 5, min=2), parameter_help("num_leaves")),
-                ui.tooltip(ui.input_numeric("gbm_depth", "Max depth (-1 = none)", -1), parameter_help("max_depth")),
-                ui.tooltip(
-                    ui.input_numeric("gbm_min_data", "Min data in leaf", 100, min=1), parameter_help("min_data_in_leaf")
-                ),
-                ui.tooltip(
-                    ui.input_numeric("gbm_row_sample", "Row sample rate", 0.75, min=0.1, max=1, step=0.05),
-                    parameter_help("bagging_fraction"),
-                ),
-                ui.tooltip(
-                    ui.input_numeric("gbm_col_sample", "Column sample rate", 1.0, min=0.1, max=1, step=0.05),
-                    parameter_help("feature_fraction"),
-                ),
-                ui.tooltip(ui.input_numeric("gbm_l1", "lambda_l1", 0.0, min=0), parameter_help("lambda_l1")),
-                ui.tooltip(ui.input_numeric("gbm_l2", "lambda_l2", 0.0, min=0), parameter_help("lambda_l2")),
-                ui.tooltip(
-                    ui.input_select(
-                        "gbm_offset", "Offset (expected total column)", ["no offset"] + num_cols
+                    ui.accordion_panel("Model parameters", 
+                        ui.tooltip(
+                            ui.input_select("gbm_objective", "Objective", list(LGBM_OBJECTIVES), selected="gamma"),
+                            parameter_help("objective"),
+                        ),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_tweedie_p", "Tweedie variance power", 1.5, min=1.01, max=1.99, step=0.05),
+                            parameter_help("tweedie_variance_power"),
+                        ),
+                        ui.tooltip(ui.input_numeric("gbm_rounds", "Max trees", 4000, min=1), parameter_help("num_iterations")),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_early", "Early stopping rounds", 50, min=0),
+                            parameter_help("early_stopping_round"),
+                        ),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_lr", "Learning rate", 0.05, min=0.001, step=0.01),
+                            parameter_help("learning_rate"),
+                        ),
+                        ui.tooltip(ui.input_numeric("gbm_leaves", "Num leaves", 5, min=2), parameter_help("num_leaves")),
+                        ui.tooltip(ui.input_numeric("gbm_depth", "Max depth (-1 = none)", 4), parameter_help("max_depth")),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_min_data", "Min data in leaf", 100, min=1), parameter_help("min_data_in_leaf")
+                        ),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_row_sample", "Row sample rate", 0.75, min=0.1, max=1, step=0.05),
+                            parameter_help("bagging_fraction"),
+                        ),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_col_sample", "Column sample rate", 1.0, min=0.1, max=1, step=0.05),
+                            parameter_help("feature_fraction"),
+                        ),
+                        ui.tooltip(ui.input_numeric("gbm_l1", "lambda_l1", 0.0, min=0), parameter_help("lambda_l1")),
+                        ui.tooltip(ui.input_numeric("gbm_l2", "lambda_l2", 0.0, min=0), parameter_help("lambda_l2")),
+                        ui.tooltip(
+                            ui.input_select("gbm_shap", "SHAP values", {"10k": "10k sample", "All": "All rows", "No": "None"}),
+                            parameter_help("shap_sample"),
+                        ),
                     ),
-                    parameter_help("offset (init_score)"),
-                ),
-                _weight_basis_select("gbm_weight_basis"),
-                ui.div(
-                    ui.input_checkbox_group(
-                        "gbm_monotone", "Monotonicity constraints", choices=monotone_choices, selected=monotone_features
-                    ),
-                    ui.output_ui("gbm_monotone_note"),
-                    style="max-height: 300px; overflow-y: auto;",
-                ),
-                ui.tooltip(
-                    ui.input_selectize(
-                        "gbm_groups",
-                        "Interaction groups (blank = all may interact)",
-                        choices=interaction_groups,
-                        multiple=True,
-                    ),
-                    parameter_help("interaction_groups"),
-                ),
-                ui.tooltip(
-                    ui.input_select("gbm_shap", "SHAP values", {"10k": "10k sample", "All": "All rows", "No": "None"}),
-                    parameter_help("shap_sample"),
+                    id="gbm_sidebar_panels",
+                    open=True,
+                    multiple=True,
                 ),
                 width=300,
             ),
@@ -931,6 +1019,62 @@ def make_app(
                 class_="daisy-model-controls",
             ),
             ui.navset_card_tab(
+                ui.nav_panel(
+                    "Tuning",
+                    ui.tags.style(
+                        ".tune-controls { overflow-x: auto; }"
+                        ".tune-controls-grid { display: grid; grid-template-columns: repeat(4, minmax(7rem, 1fr));"
+                        " column-gap: .75rem; align-items: end; min-width: 34rem; }"
+                        ".tune-controls-grid .form-group, .tune-controls-grid .shiny-input-container"
+                        " { margin-bottom: 0; }"
+                        ".tune-actions { display: flex; align-items: center; justify-content: space-between;"
+                        " gap: .75rem; margin: .25rem 0 .75rem 0; flex-wrap: wrap; min-width: 34rem; }"
+                        ".tune-actions .shiny-input-container { margin-bottom: 0; }"
+                    ),
+                    ui.div(
+                        ui.div(
+                            ui.input_numeric("gbm_tune_trials", "Trials", 30, min=2, max=500),
+                            ui.input_numeric("gbm_tune_holdout", "Validation share", 0.2, min=0.05, max=0.5, step=0.05),
+                            ui.input_numeric("gbm_tune_seed", "Seed", 1, min=0),
+                            ui.tooltip(
+                                ui.input_numeric("gbm_tune_timeout", "Timeout (s)", 0, min=0, step=30),
+                                "Stop the search after this many seconds. 0 means no limit.",
+                            ),
+                            class_="tune-controls-grid",
+                        ),
+                        ui.div(
+                            ui.input_radio_buttons(
+                                "gbm_tune_method",
+                                "Search",
+                                {"tpe": "Bayesian (TPE)", "random": "Random"},
+                                selected="tpe",
+                                inline=True,
+                            ),
+                            ui.div(
+                                ui.input_action_button("gbm_tune_run", "Run tuning", class_="btn-primary"),
+                                ui.input_action_button("gbm_tune_restore", "Restore", class_="ms-1"),
+                            ui.input_action_button("gbm_tune_stop", "Stop and save", class_="ms-1"),
+                            ui.input_action_button("gbm_tune_load", "Load best parameters...", class_="ms-1"),
+                            ),
+                            class_="tune-actions",
+                        ),
+                        class_="tune-controls",
+                    ),
+                    ui.accordion(
+                        ui.accordion_panel("Search ranges", *_tuning_range_ui()),
+                        id="gbm_tune_ranges",
+                        open=False,
+                    ),
+                    ui.output_text("gbm_tune_status"),
+                    output_widget("gbm_tune_plot", height="420px"),
+                    ui.accordion(
+                        ui.accordion_panel("Settings changed", ui.output_data_frame("gbm_tune_best")),
+                        ui.accordion_panel("Trials", ui.output_data_frame("gbm_tune_trials_table")),
+                        id="gbm_tune_tables",
+                        open=False,  # both collapsed, so the headers sit right under the plot
+                        multiple=True,
+                    ),
+                ),
                 ui.nav_panel("Training", output_widget("gbm_eval_plot", height="380px"), ui.output_text("gbm_stats")),
                 ui.nav_panel(
                     "Model Overview",
@@ -2573,7 +2717,7 @@ def make_app(
             expected = None
             if metric in ("predicted", "ae"):
                 key = input.map_model()
-                if not key or not overlay_models():
+                if not key or key not in overlay_models():
                     ui.notification_show("Build a model first: the predictions come from a GLM or GBM.", type="warning")
                     req(False)
                 family, model = model_by_key(key)
@@ -2886,16 +3030,13 @@ def make_app(
             yield prediction_csv
 
         # ---------------- GBMs
-        def _fit_gbm(
+        def _gbm_settings(
             positive_only: bool,
         ):
-            """Build a GBM from the GBMs tab settings and add it to the session. With ``positive_only`` the rows whose
-            response is zero, negative or missing are left out of this model."""
+            """The GBMs tab settings as build_gbm arguments: (features, params, keyword arguments). Shared by the
+            GBM build and the Tuning tab, so both use the same features, constraints and offsets."""
             available_features = _gbm_features_from_spec(feat_df, all_cols, response(), weight())
             feats = [c for c in (input.gbm_features() or []) if c in available_features]
-            if not feats:
-                ui.notification_show("Select at least one feature", type="warning")
-                return
             params = dict(
                 objective=input.gbm_objective(),
                 num_iterations=int(input.gbm_rounds()),
@@ -2915,6 +3056,26 @@ def make_app(
                 gbm_feature_spec.loc[~gbm_feature_spec["feature"].isin(selected_monotone), "monotonicity"] = ""
             if input.gbm_objective() == "tweedie":
                 params["tweedie_variance_power"] = input.gbm_tweedie_p()
+            build_kwargs = dict(
+                init_score=input.gbm_offset(),
+                feature_table=gbm_feature_spec,
+                interaction_groups=list(input.gbm_groups() or []) or None,
+                num_threads=num_threads,
+                weight_basis=input.gbm_weight_basis(),
+                treatments=treatments_from_spec(d0, feat_df, feats),
+                positive_response=positive_only,
+            )
+            return feats, params, build_kwargs
+
+        def _fit_gbm(
+            positive_only: bool,
+        ):
+            """Build a GBM from the GBMs tab settings and add it to the session. With ``positive_only`` the rows whose
+            response is zero, negative or missing are left out of this model."""
+            feats, params, build_kwargs = _gbm_settings(positive_only)
+            if not feats:
+                ui.notification_show("Select at least one feature", type="warning")
+                return
             with ui.Progress(min=0, max=1) as prog:
                 prog.set(0.2, message="GBM", detail="training")
                 try:
@@ -2924,14 +3085,8 @@ def make_app(
                         weight(),
                         feats,
                         params,
-                        init_score=input.gbm_offset(),
-                        feature_table=gbm_feature_spec,
-                        interaction_groups=list(input.gbm_groups() or []) or None,
                         shap_sample=input.gbm_shap(),
-                        num_threads=num_threads,
-                        weight_basis=input.gbm_weight_basis(),
-                        treatments=treatments_from_spec(d0, feat_df, feats),
-                        positive_response=positive_only,
+                        **build_kwargs,
                     )
                 except NonPositiveResponseError as e:
                     ui.modal_show(_positive_response_modal(e.count, e.total, "GBM", "gbm_positive_ok"))
@@ -2962,6 +3117,261 @@ def make_app(
             """After the user agrees, build the GBM on the rows with a response above 0. The data itself is not changed."""
             ui.modal_remove()
             _fit_gbm(True)
+
+        gbm_tune_state = reactive.value(None)  # the last tuning run (a TuningResult)
+        gbm_tune_active = reactive.value(None)  # the id of the tuning run in progress, for Stop and save
+        gbm_tune_job = reactive.value(None)  # the running search: its progress and, when done, its result
+        gbm_tune_previous = reactive.value(None)  # the GBMs tab values from before that run, for Restore
+
+        def _set_gbm_inputs(values: dict):
+            """Write settings into the GBMs tab inputs. ``values`` maps a setting name to its value."""
+            for name, value in values.items():
+                input_id = TUNED_GBM_INPUTS[name]
+                if name in TUNED_INT_SETTINGS:
+                    ui.update_numeric(input_id, value=int(value))
+                else:
+                    ui.update_numeric(input_id, value=float(value))
+
+        def _start_gbm_tuning_job():
+            """Start the search on a background thread and return its job record. The Tuning tab polls the job, so
+            the Stop button and the progress stay responsive while it runs."""
+            feats, params, build_kwargs = _gbm_settings(False)
+            if not feats:
+                ui.notification_show("Select at least one feature on the GBMs tab first.", type="warning")
+                return None
+            try:
+                n_trials = int(input.gbm_tune_trials())
+                seed = int(input.gbm_tune_seed())
+                holdout = float(input.gbm_tune_holdout())
+                timeout = float(input.gbm_tune_timeout() or 0) or None
+                method = input.gbm_tune_method()
+                ranges = _tuning_ranges_from_inputs(input)
+            except (TypeError, ValueError) as e:
+                ui.notification_show(f"Check the tuning settings: {e}", type="warning")
+                return None
+            previous = {name: input[input_id]() for name, input_id in TUNED_GBM_INPUTS.items()}
+            run_id = uuid.uuid4().hex
+            job = {
+                "run_id": run_id,
+                "method": method,
+                "n_trials": n_trials,
+                "timeout": timeout,
+                "trials": 0,
+                "started": time.time(),
+                "done": False,
+                "result": None,
+                "error": None,
+                "previous": previous,
+            }
+            d, response_name, weight_name = d0, response(), weight()
+
+            def on_trial(count):
+                job["trials"] = count
+
+            def worker():
+                try:
+                    job["result"] = tune_gbm(
+                        d,
+                        response_name,
+                        weight_name,
+                        feats,
+                        params,
+                        n_trials=n_trials,
+                        seed=seed,
+                        holdout=holdout,
+                        method=method,
+                        ranges=ranges,
+                        timeout=timeout,
+                        on_trial=on_trial,
+                        run_id=run_id,
+                        **build_kwargs,
+                    )
+                except BaseException as e:  # reported on the Tuning tab; a stop is handled by the search itself
+                    job["error"] = e
+                finally:
+                    job["done"] = True
+
+            # a run is stopped (and saved) when its browser session ends, for example when the tab is closed
+            current = get_current_session()
+            if current is not None:
+                current.on_ended(lambda: request_stop(run_id))
+            threading.Thread(target=worker, daemon=True).start()
+            gbm_tune_active.set(run_id)
+            return job
+
+        @reactive.effect
+        @reactive.event(input.gbm_tune_run, ignore_init=True)
+        def _run_gbm_tuning():
+            """Start a tuning run. The Tuning tab's progress and results are handled by _poll_gbm_tuning."""
+            job = _start_gbm_tuning_job()
+            if job is not None:
+                gbm_tune_job.set(job)
+
+        @reactive.effect
+        def _poll_gbm_tuning():
+            """Show the progress of the running search, then put its results on the Tuning tab when it ends."""
+            job = gbm_tune_job()
+            if job is None:
+                return
+            if not job["done"]:
+                reactive.invalidate_later(1)
+                label = METHOD_LABELS[job["method"]]
+                detail = f"{label}: {job['trials']} of {job['n_trials']} trials, {time.time() - job['started']:.0f}s"
+                if job["timeout"]:
+                    detail += f" of {job['timeout']:.0f}s"
+                ui.notification_show(f"Tuning {detail}", id="gbm_tune_progress", duration=None, type="message")
+                return
+            ui.notification_remove("gbm_tune_progress")
+            gbm_tune_job.set(None)
+            gbm_tune_active.set(None)
+            if job["error"] is not None:
+                _notify_error("Tuning failed", job["error"])
+                return
+            result = job["result"]
+            gbm_tune_previous.set(job["previous"])
+            gbm_tune_state.set(result)
+            _set_gbm_inputs(result.best_params)
+            saved = f" Saved to {result.saved_to}." if result.saved_to else ""
+            if result.stop_reason == "finished":
+                ui.notification_show(
+                    f"Tuning finished: validation loss {result.best_value:.5f} (before: {result.baseline_value:.5f}). "
+                    f"The GBMs tab now uses the best settings.{saved}",
+                    type="message",
+                    duration=12,
+                )
+            else:
+                reason = {
+                    "timeout": "the time limit was reached",
+                    "cancelled": "you asked it to stop",
+                    "interrupted": "it was interrupted",
+                }.get(result.stop_reason, f"it stopped: {result.error}")
+                ui.notification_show(
+                    f"Tuning stopped early because {reason}. The best settings so far are on the GBMs tab.{saved}",
+                    type="warning",
+                    duration=None,
+                )
+
+        @reactive.effect
+        @reactive.event(input.gbm_tune_stop)
+        def _stop_gbm_tuning():
+            """Stop the search after its current trial. The best settings found so far are still saved and applied."""
+            run_id = gbm_tune_active()
+            if run_id and request_stop(run_id):
+                ui.notification_show(
+                    "Stopping after the trial in progress. The best settings so far will be saved.", type="message"
+                )
+            else:
+                ui.notification_show("No tuning is running.", type="warning")
+
+        @reactive.effect
+        @reactive.event(input.gbm_tune_load)
+        async def _load_gbm_best_parameters():
+            """Browse to a best_params JSON (or a tuning zip) and put its settings on the GBMs tab."""
+            path = await asyncio.to_thread(
+                pick_file,
+                "Choose a best parameters file",
+                [("Tuning results", ["*.json", "*.zip"])],
+            )
+            if not path:
+                return
+            try:
+                params = read_best_parameters(path)
+            except Exception as e:
+                _notify_error("Could not read the best parameters", e)
+                return
+            known = {name: value for name, value in params.items() if name in TUNED_GBM_INPUTS}
+            if not known:
+                ui.notification_show(
+                    "The file has no GBM settings that the Tuning tab knows about.", type="warning"
+                )
+                return
+            previous = {name: input[input_id]() for name, input_id in TUNED_GBM_INPUTS.items()}
+            try:
+                _set_gbm_inputs(known)
+            except (TypeError, ValueError) as e:
+                _notify_error("Could not apply the best parameters", e)
+                return
+            gbm_tune_previous.set(previous)
+            ignored = sorted(set(params) - set(known))
+            note = f" Not used: {', '.join(ignored)}." if ignored else ""
+            ui.notification_show(
+                f"Loaded best parameters from {Path(path).name} onto the GBMs tab.{note} Restore brings back the "
+                "settings from before.",
+                type="message",
+                duration=10,
+            )
+
+        @reactive.effect
+        @reactive.event(input.gbm_tune_restore)
+        def _restore_gbm_settings():
+            """Put back the GBMs tab settings from before the last tuning run."""
+            previous = gbm_tune_previous()
+            if not previous:
+                ui.notification_show("There is no tuning run to undo.", type="warning")
+                return
+            _set_gbm_inputs(previous)
+            gbm_tune_previous.set(None)
+            gbm_tune_state.set(None)
+            ui.notification_show("Restored the GBMs tab settings from before the tuning.", type="message")
+
+        @render.text
+        def gbm_tune_status():
+            """What the last tuning run found, against the settings it started from."""
+            result = gbm_tune_state()
+            if result is None:
+                return "No tuning run yet. The GBMs tab settings are the baseline the search has to beat."
+            change = (
+                (result.best_value - result.baseline_value) / abs(result.baseline_value) if result.baseline_value else 0.0
+            )
+            stopped = {
+                "finished": "finished",
+                "timeout": "stopped at the time limit",
+                "cancelled": "stopped by you",
+                "interrupted": "interrupted",
+                "error": f"stopped after an error ({result.error})",
+            }[result.stop_reason]
+            saved = f" Saved to {result.saved_to}." if result.saved_to else ""
+            return (
+                f"Best {result.best_value:.5f} vs {result.baseline_value:.5f} before ({change:+.2%}) after "
+                f"{result.n_trials} trials, {result.elapsed:.0f}s, {METHOD_LABELS[result.method]}: {stopped}. "
+                f"Validation rows {result.validation_rows:,}; training rows {result.training_rows:,}.{saved}"
+            )
+
+        @render_widget
+        def gbm_tune_plot():
+            """Each trial's validation loss, and the best value found so far."""
+            from plotly import graph_objects as go
+
+            result = gbm_tune_state()
+            table = result.trials if result is not None else pd.DataFrame()
+            widget = go.FigureWidget(_json_safe_figure(trials_figure(table)))
+            widget._config = {"responsive": True}  # redraw to the panel's width when the window or sidebar changes
+            return widget
+
+        @render.data_frame
+        def gbm_tune_best():
+            """The settings the tuning changed: before and after."""
+            result = gbm_tune_state()
+            if result is None:
+                return render.DataGrid(pd.DataFrame(columns=["Setting", "Before", "After"]), height="120px")
+            previous = gbm_tune_previous() or {}
+            rows = [
+                {
+                    "Setting": name,
+                    "Before": previous.get(name),
+                    "After": result.best_params.get(name),
+                }
+                for name in TUNED_GBM_INPUTS
+            ]
+            return render.DataGrid(pd.DataFrame(rows), height="220px")
+
+        @render.data_frame
+        def gbm_tune_trials_table():
+            """Every trial: its validation loss, state and settings."""
+            result = gbm_tune_state()
+            if result is None:
+                return render.DataGrid(pd.DataFrame(columns=["trial", "validation loss", "state"]), height="120px")
+            return render.DataGrid(_show(result.trials), height="320px")
 
         @render_widget
         def gbm_eval_plot():
@@ -3448,7 +3858,8 @@ def make_app(
         def _overlay_feature_choices():
             """The features of the chosen base model in two groups; a new base model clears the suggestions of the old."""
             key = input.overlay_model()
-            if not key or not overlay_models():
+            # the drop-down can still hold a key for a model that has been removed (e.g. by Keep only this model)
+            if not key or key not in overlay_models():
                 return
             family, model = model_by_key(key)
             modelled, others = overlay_feature_groups(family, model)
@@ -3479,7 +3890,7 @@ def make_app(
         async def _overlay_calculate():
             """Calculate suggested band relativities for every feature of the base model from the training rows, with bootstrap ranges."""
             key = input.overlay_model()
-            if not key:
+            if not key or key not in overlay_models():
                 ui.notification_show("Choose a base model first.", type="warning")
                 return
             family, model = model_by_key(key)
