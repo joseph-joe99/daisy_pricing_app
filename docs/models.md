@@ -17,6 +17,14 @@
 - **GBMs** are LightGBM models. Each build setting in the GBMs sidebar has a hover message explaining it, and the
   GBM parameters table shows the same messages. Monotonicity and interaction groups come from the feature
   specification.
+- The GBMs tab's **Tuning** tab searches max depth, the learning rate, leaves, min data in leaf, row and column sampling, and
+  L1/L2 (leaves are capped at 2^depth when a depth is set) with Bayesian optimisation (Optuna, TPE). It uses the training rows only: a seeded share is held out for
+  validation (default 20%), and the test rows are not used. Each trial is a full GBM build with early stopping, and
+  the settings on the tab at the start are the first trial. The best settings replace the tab's settings, and
+  **Restore previous settings** brings the old ones back. The search method is Bayesian (TPE) or random. **Search
+  ranges** sets the low and high end of each setting, and the depths to try. **Timeout** stops the search after this many
+  seconds (a trial already running finishes first). Whether it finishes, times out or fails, the best settings found are
+  saved as a zip in the project's `tuning_results/` folder. **Stop and save** ends a run after its current trial and saves the best so far; so does closing the browser tab or pressing Ctrl+C in the terminal. While a run is in progress, a checkpoint with the best so far is kept in the same folder, with the best settings (JSON), every trial (CSV) and the validation loss plot (HTML).
 - Each model shows metrics, a lift chart with its Lorenz curve, predictions, and importance.
 The gamma objective needs a response above 0 on every row. If a gamma GBM or GLM finds rows with a zero, negative or
 missing response or weight, the app asks whether to build it without those rows. Agreeing leaves those rows out of that
