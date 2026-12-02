@@ -25,9 +25,9 @@ shiny run app.py --reload                   # demo: UK motor dataset (about 283,
 Other ways to start the app:
 
 ```bash
-python -m daisy                             # this computer's address and localhost, port 8000
+python -m daisy                             # this computer's network address only, port 8000
 python -m daisy --host 127.0.0.1            # this computer only
-shiny run app.py --host 0.0.0.0 --port 8000 # every address of this computer
+shiny run app.py --host 0.0.0.0 --port 8000 # every address of this computer, and localhost
 ```
 
 To serve over HTTPS on one port, give a certificate and its key. The app then answers only on `https://` at that
