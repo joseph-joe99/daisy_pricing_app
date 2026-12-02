@@ -619,6 +619,27 @@ def metrics_comparison_table(
     )
 
 
+def gbm_bundle_problem(model, data: pd.DataFrame, response: str, weight: str) -> str | None:
+    """Why a loaded GBM cannot be shown with the current data and settings, or None when it can.
+
+    The views (metrics, plots, tables) recompute from the data, so the model must have been built on the same rows,
+    features, response and weight.
+    """
+    if not hasattr(model, "booster") or not hasattr(model, "features"):
+        return "This file is not a Daisy GBM model."
+    missing = [f for f in model.features if f not in data.columns]
+    if missing:
+        return "The loaded data is missing model features: " + ", ".join(missing) + "."
+    rows = None if getattr(model, "pred_rows", None) is None else len(model.pred_rows)
+    if rows is not None and rows != len(data):
+        return f"The model was built on {rows:,} rows and the loaded data has {len(data):,}. Load the same data first."
+    if model.response != response:
+        return f"The model's response is {model.response}, but the app's response is {response}. Choose it first."
+    if model.weight != weight:
+        return f"The model's weight is {model.weight}, but the app's weight is {weight}. Choose it first."
+    return None
+
+
 def make_app(
     data: pd.DataFrame,
     *,
@@ -1188,7 +1209,13 @@ def make_app(
                     ui.output_data_frame("gbm_rb_table"),
                 ),
                 ui.nav_spacer(),
-                ui.nav_control(ui.input_action_button("gbm_build", "Build GBM", class_="btn-primary")),
+                ui.nav_control(
+                    ui.div(
+                        ui.input_action_button("gbm_load_bundle", "Load model bundle..."),
+                        ui.input_action_button("gbm_build", "Build GBM", class_="btn-primary"),
+                        class_="d-flex gap-2 align-items-center",
+                    )
+                ),
             ),
         ),
     )
@@ -3144,6 +3171,35 @@ def make_app(
             """After the user agrees, build the GBM on the rows with a response above 0. The data itself is not changed."""
             ui.modal_remove()
             _fit_gbm(True)
+
+        @reactive.effect
+        @reactive.event(input.gbm_load_bundle)
+        async def _load_gbm_bundle():
+            """Browse to a saved GBM model bundle (or model.pkl) and add it to the session, so its tables and plots show again."""
+            path = await asyncio.to_thread(
+                pick_file,
+                "Choose a model bundle",
+                [("Model bundle", ["*.zip", "*.pkl", "*.pickle"])],
+            )
+            if not path:
+                return
+            try:
+                model = read_gbm_pickle(path)
+            except Exception as e:
+                _notify_error("Could not read the model bundle", e)
+                return
+            problem = gbm_bundle_problem(model, d0, response(), weight())
+            if problem:
+                ui.notification_show(f"Not loaded: {problem}", type="error", duration=None)
+                return
+            ms = gbm_models() + [model]
+            gbm_models.set(ms)
+            chart_default_model.set(f"gbm:{len(ms) - 1}")
+            ui.update_select("gbm_model", choices={str(i): x.name for i, x in enumerate(ms)}, selected=str(len(ms) - 1))
+            ranked = _ranked_features(d0, model, "gbm", list(model.features))
+            ui.update_select("gbm_rb_feature", choices=ranked)
+            ui.update_select("gbm_shap_feature", choices=ranked)
+            ui.notification_show(f"Loaded {model.name} from {Path(path).name}.", type="message")
 
         gbm_tune_state = reactive.value(None)  # the last tuning run (a TuningResult)
         gbm_tune_active = reactive.value(None)  # the id of the tuning run in progress, for Stop and save

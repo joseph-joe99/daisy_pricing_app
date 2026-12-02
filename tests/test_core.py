@@ -3274,3 +3274,37 @@ def test_interaction_heatmap_uses_labels_and_a_blank_diagonal():
     heat = fig.data[0]
     assert list(heat.x) == ["Driver age", "x2"]
     assert np.isnan(heat.z[0][0]) and heat.z[0][1] == 0.5
+
+
+# ---- Loading a saved GBM model bundle back onto the GBM tab ----
+
+
+def test_saved_gbm_bundle_reloads_and_matches_the_same_data_settings(tmp_path):
+    import zipfile
+
+    from daisy.app import gbm_bundle_problem
+    from daisy.scoring import read_gbm_pickle
+
+    d = _interaction_data(n=600)
+    model = build_gbm(
+        d, "y", "N", ["x1", "x2", "x3"], {"objective": "poisson", "num_iterations": 20}, shap_sample="10k", num_threads=1
+    )
+    bundle = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        archive.writestr("model.pkl", pickle.dumps(model))
+    loaded = read_gbm_pickle(bundle)
+    assert len(loaded.pred_rows) == len(d)
+    assert loaded.SHAP is not None
+    assert gbm_bundle_problem(loaded, d, "y", "N") is None
+
+
+def test_gbm_bundle_is_refused_when_data_or_settings_differ():
+    from daisy.app import gbm_bundle_problem
+
+    d = _interaction_data(n=600)
+    model = build_gbm(d, "y", "N", ["x1", "x2"], {"objective": "poisson", "num_iterations": 5}, shap_sample="No", num_threads=1)
+    assert "rows" in gbm_bundle_problem(model, d.iloc[:100], "y", "N")
+    assert "missing model features" in gbm_bundle_problem(model, d.drop(columns=["x1"]), "y", "N")
+    assert "response" in gbm_bundle_problem(model, d, "x3", "N")
+    assert "weight" in gbm_bundle_problem(model, d.assign(w=1.0), "y", "w")
+    assert "not a Daisy GBM" in gbm_bundle_problem(object(), d, "y", "N")
