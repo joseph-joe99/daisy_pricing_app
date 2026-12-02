@@ -15,7 +15,7 @@ pricing models without writing code.
 ## Install and run
 
 ```bash
-python3.12 -m venv py312
+python3.12 -m venv py312                    # Assumes Python3.12 is already installed. If not, Install it first.
 source py312/bin/activate                   # Windows: .\py312\Scripts\activate
 pip install --upgrade pip
 pip install -r requirements.txt
