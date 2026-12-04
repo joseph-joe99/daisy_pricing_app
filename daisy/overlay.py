@@ -1,8 +1,9 @@
 """Adjustment overlays: band-level relativities applied on top of a base model's predictions.
 
-For one feature, the rows are grouped into bands; each band's actual / expected (A/E) is bootstrapped to get
-90%, 95% and 99% ranges. A band is adjusted when its 99% range lies entirely above or entirely below 1, flagged for
-review when only its 95% or 90% range does, and otherwise kept at 1. Pure logic (no Shiny), used by the Overlays tab.
+For one feature, the rows are grouped into bands; each band's actual / expected (A/E) is bootstrapped to get the
+central ranges set in INTERVAL_PERCENTS. A band is adjusted when its widest range lies entirely above or entirely below
+1, flagged for review when only one of the narrower ranges does, and otherwise kept at 1. Pure logic (no Shiny), used
+by the Overlays tab. Change INTERVAL_PERCENTS to change the ranges everywhere (the table, charts, rule and labels).
 """
 from __future__ import annotations
 from dataclasses import dataclass, field
@@ -10,11 +11,56 @@ import re
 import numpy as np
 import pandas as pd
 
-LEVELS = {"90%": (5.0, 95.0), "95%": (2.5, 97.5), "99%": (0.5, 99.5)}  # central intervals (percentiles)
-RULE = (
-    "Adjust when the 99% range lies entirely above or below 1 (it does not contain 1); review when only the 95% "
-    "or 90% range does not contain 1; otherwise keep the relativity at 1."
-)
+# The central ranges the overlay rule uses, in percent, from the narrowest to the widest. This is the default; the
+# Overlays tab can use other ranges. The bootstrap, status rule, rule text, table and charts all follow the ranges used.
+INTERVAL_PERCENTS = (60, 90, 95)
+
+
+def check_interval_percents(percents) -> str | None:
+    """A problem with the three ranges (narrowest, middle, widest), or None when they are fine."""
+    try:
+        values = [float(p) for p in percents]
+    except (TypeError, ValueError):
+        return "the ranges must be numbers"
+    if len(values) != 3:
+        return "three ranges are needed: narrowest, middle and widest"
+    if any(not 50 <= p < 100 for p in values):
+        return "each range must be from 50% up to (not including) 100%"
+    if not values[0] < values[1] < values[2]:
+        return "the ranges must rise: narrowest, then middle, then widest"
+    return None
+
+
+def interval_tags(percents=INTERVAL_PERCENTS) -> tuple[str, ...]:
+    """The suffixes of the lo/hi columns for each range, e.g. ("90", "95", "99")."""
+    return tuple(f"{p:g}" for p in percents)
+
+
+def interval_levels(percents=INTERVAL_PERCENTS) -> dict:
+    """Each range's name and its percentiles of the bootstrap, e.g. {"90%": (5.0, 95.0), ...}."""
+    return {f"{p:g}%": ((100 - p) / 2, 100 - (100 - p) / 2) for p in percents}
+
+
+def interval_rule(percents=INTERVAL_PERCENTS) -> str:
+    """The rule in words for these ranges."""
+    tags = interval_tags(percents)
+    narrower = " or ".join(f"{t}%" for t in reversed(tags[:-1]))
+    return (
+        f"Adjust when the {tags[-1]}% range lies entirely above or below 1 (it does not contain 1); review when only "
+        f"the {narrower} range does not contain 1; otherwise keep the relativity at 1."
+    )
+
+
+TAGS = interval_tags()  # the suffixes of the lo/hi columns for the default ranges
+WIDEST_TAG = TAGS[-1]
+NARROWER_TAGS = TAGS[:-1]
+LEVELS = interval_levels()  # percentiles of each range
+RULE = interval_rule()
+
+
+def range_label(tag: str) -> str:
+    """The name of a range in the tables and charts, e.g. "90% range"."""
+    return f"{tag}% range"
 
 
 def category_levels(values) -> list[str]:
@@ -77,8 +123,9 @@ def bootstrap_intervals(
     keys,
     samples: int = 500,
     seed: int = 1,
+    percents=INTERVAL_PERCENTS,
 ) -> pd.DataFrame:
-    """The 90%, 95% and 99% intervals of each band's A/E, from resampling the band's rows with replacement."""
+    """The central ranges (INTERVAL_PERCENTS) of each band's A/E, from resampling the band's rows with replacement."""
     rng = np.random.default_rng(seed)
     a = np.asarray(actual, dtype=float)
     e = np.asarray(expected, dtype=float)
@@ -90,8 +137,7 @@ def bootstrap_intervals(
         draws = rng.integers(0, len(idx), size=(samples, len(idx)))
         ratio = a[idx][draws].sum(axis=1) / e[idx][draws].sum(axis=1)
         record = {"band": band}
-        for level, (low, high) in LEVELS.items():
-            tag = level.rstrip("%")
+        for tag, (low, high) in zip(interval_tags(percents), interval_levels(percents).values()):
             record[f"lo{tag}"], record[f"hi{tag}"] = np.percentile(ratio, [low, high])
         rows.append(record)
     return pd.DataFrame(rows).set_index("band")
@@ -100,11 +146,14 @@ def bootstrap_intervals(
 def suggest(
     table: pd.DataFrame,
     intervals: pd.DataFrame,
+    percents=INTERVAL_PERCENTS,
 ) -> pd.DataFrame:
-    """Status and suggested relativity of each band under the rule in RULE."""
+    """Status and suggested relativity of each band under the rule for these ranges (see interval_rule)."""
+    tags = interval_tags(percents)
     out = table.join(intervals, how="left")
-    excl = {tag: (out[f"lo{tag}"] > 1) | (out[f"hi{tag}"] < 1) for tag in ("99", "95", "90")}
-    status = np.where(excl["99"], "Adjust", np.where(excl["95"] | excl["90"], "Review", "Keep at 1"))
+    excl = {tag: (out[f"lo{tag}"] > 1) | (out[f"hi{tag}"] < 1) for tag in tags}
+    review = np.logical_or.reduce([excl[tag] for tag in tags[:-1]])
+    status = np.where(excl[tags[-1]], "Adjust", np.where(review, "Review", "Keep at 1"))
     out["status"] = status
     # a band with no actual or no expected (A/E of 0 or undefined) keeps a relativity of 1, never 0
     usable = np.isfinite(out["AE"]) & (out["AE"] > 0)
@@ -126,6 +175,7 @@ class Overlay:
     levels: list = field(default_factory=list)  # the levels of a categorical feature (empty when numeric)
     minimum: float | None = None  # the specification's Min and Max, which cap the bands of a numeric feature
     maximum: float | None = None
+    percents: tuple = INTERVAL_PERCENTS  # the three ranges the suggestions were made with
 
     def band_keys(
         self,

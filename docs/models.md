@@ -78,7 +78,7 @@ levels use a relativity of 1.
 
 ## Model bundles and model files
 
-**Model bundle (.zip)** contains `model.pkl`, the complete GBM, and `metadata.json`. The `model.txt` in the bundle is
+**Model bundle (.zip)** contains `model.pkl`, the complete GBM, and `metadata.json`. **Load model bundle...** on the GBMs tab reads a saved bundle (or `model.pkl`) back in, with its tables and plots. The loaded data must be the same rows as the model was built on, and the response and weight must match the app's settings; otherwise it is refused with the reason. The `model.txt` in the bundle is
 the raw LightGBM booster: for a model trained with an offset, add `offset_base` from `metadata.json` to its raw
 score. Only open model files you trust, because loading a pickle can run code.
 

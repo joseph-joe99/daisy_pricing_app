@@ -5,7 +5,7 @@ policy_status,Policy Status,,,,,,A,feature,feature,,
 business_type,Business Type,,,,,,A,feature,feature,,
 payment_frequency,Payment Frequency,,,,,,A,feature,feature,,
 bonus_score,Bonus Score,,,,,,A,feature,feature,,
-driver_age,Driver Age,,,,,,A,feature,feature,,
+driver_age,Driver Age,,,,1,,A,feature,feature,,
 vehicle_age,Vehicle Age,,,,,,A,feature,feature,,
 age_driving_licence,Age licence Obtained,,18,60,1,,A,feature,feature,,capped
 fuel_type,Fuel Type,,,,,,A,feature,feature,,

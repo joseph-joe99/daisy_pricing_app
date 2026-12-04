@@ -1,8 +1,7 @@
 """python -m daisy  ->  serve the demo dataset.
 
-It is served on the IP address of the computer running it (and on localhost), so other computers on the network
-can open it;
-python -m daisy --host 127.0.0.1 keeps it to this computer only.
+It is served on this computer's network IP address only, so other computers on the network can open it at that
+address. python -m daisy --host 127.0.0.1 keeps it to this computer only; --host 0.0.0.0 serves every address.
 """
 import argparse
 import socket
@@ -31,19 +30,20 @@ def serve(
     ssl_certfile: str | None = None,
     ssl_keyfile: str | None = None,
 ) -> None:
-    """Run a Daisy app on this computer's IP address and on localhost (every address, when ``host`` is None).
+    """Run a Daisy app on this computer's network IP address only (when ``host`` is None).
 
-    Pass ``host="127.0.0.1"`` to keep the app to this computer only. Pass ``ssl_certfile`` and ``ssl_keyfile`` to
-    serve HTTPS on the same single port instead of HTTP.
+    Pass ``host="127.0.0.1"`` to keep the app to this computer, or ``host="0.0.0.0"`` to serve every address of
+    this computer (then localhost works too). Pass ``ssl_certfile`` and ``ssl_keyfile`` to serve HTTPS on the same
+    single port instead of HTTP.
     """
     if bool(ssl_certfile) != bool(ssl_keyfile):
         raise ValueError("HTTPS needs both a certificate file and a key file")
     scheme = "https" if ssl_certfile else "http"
-    host = host or "0.0.0.0"
+    host = host or network_address()
     everywhere = host in ("0.0.0.0", "::")
     address = network_address() if everywhere else host
     print(f"Daisy is running at {scheme}://{address}:{port}", flush=True)
-    if everywhere and address != "127.0.0.1":
+    if everywhere:
         print(f"On this computer you can also use {scheme}://localhost:{port}", flush=True)
     if launch_browser:  # opened here because a browser cannot open the listening address 0.0.0.0 on every system
         threading.Timer(1.5, webbrowser.open, args=(f"{scheme}://{address}:{port}",)).start()
@@ -64,8 +64,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--host",
         default=None,
-        help="address to listen on (default: every address of this computer, so its IP address "
-        "and localhost both work; 127.0.0.1 for this computer only)",
+        help="address to listen on (default: this computer's network IP address only; 127.0.0.1 for this "
+        "computer only; 0.0.0.0 for every address, which also makes localhost work)",
     )
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
