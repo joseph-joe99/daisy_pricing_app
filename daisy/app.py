@@ -33,6 +33,7 @@ from .banding import banding_guesser, bin_count, resolve_treatment, treatment_te
 from .data import DATA_DIR, demo_spec_paths, numerical_cols
 from .filters import apply_filter, filter_text
 from .gbm import (
+    gamma_rows_without_positive_response,
     INTERACTION_MAX_ROWS,
     LGBM_OBJECTIVES,
     NonPositiveResponseError,
@@ -87,7 +88,11 @@ from .specs import (
 from .summary import add_total_row, column_summary, one_way_summary
 from .overlay import (
     Overlay,
-    RULE as OVERLAY_RULE,
+    INTERVAL_PERCENTS,
+    check_interval_percents,
+    interval_rule,
+    interval_tags,
+    range_label,
     apply_overlay,
     band_label,
     band_starts,
@@ -569,19 +574,25 @@ def _positive_response_modal(
     total: int,
     model_kind: str,
     button_id: str,
+    action: str = "Build",
 ):
-    """The dialog offered when a gamma model has rows with a zero, negative or missing response or weight: build on the rest."""
+    """The dialog offered when a gamma model has rows with a zero, negative or missing response or weight: build (or
+    tune) on the rest."""
     return ui.modal(
         f"{count:,} of {total:,} row(s) have a zero, negative or missing response or weight, which the Gamma objective "
-        f"cannot fit. Build this {model_kind} without those rows? Your data is not changed: they are only left out of "
+        f"cannot fit. {action} this {model_kind} without those rows? Your data is not changed: they are only left out of "
         "this model's training, test and metrics.",
         title="Gamma needs a response above 0",
         footer=ui.div(
             ui.modal_button("Cancel"),
-            ui.input_action_button(button_id, "Build on response > 0", class_="btn-primary"),
+            ui.input_action_button(button_id, f"{action} on response > 0", class_="btn-primary"),
         ),
         easy_close=True,
     )
+
+
+# Shading of the overlay ranges, widest first to match the drawing order: the narrowest range is the darkest
+_RANGE_SHADING = ("rgba(148,103,189,0.16)", "rgba(255,127,14,0.24)", "rgba(44,160,44,0.34)")
 
 
 def _notify_error(
@@ -1197,6 +1208,12 @@ def make_app(
                     ui.output_data_frame("gbm_shap_rel_table"),
                 ),
                 ui.nav_panel(
+                    "Beeswarm",
+                    ui.output_text("gbm_shap_note"),
+                    ui.input_numeric("gbm_bee_top", "Features shown", 15, min=3, max=40),
+                    output_widget("gbm_beeswarm", height="560px"),
+                ),
+                ui.nav_panel(
                     "Interactions",
                     ui.output_text("gbm_interaction_note"),
                     output_widget("gbm_interaction_heatmap", height="460px"),
@@ -1380,6 +1397,13 @@ def make_app(
                 ui.h6("3. Model & Bootstrap Samples"),
                 ui.input_select("overlay_model", "Base model", choices=[]),
                 ui.input_numeric("overlay_samples", "Bootstrap samples", 500, min=100, max=2000),
+                ui.p("Ranges for the bootstrap: narrowest, middle and widest (%).", class_="text-muted small mb-1"),
+                ui.layout_columns(
+                    ui.input_numeric("overlay_range_narrow", "Narrowest", INTERVAL_PERCENTS[0], min=50, max=99.9, step=1),
+                    ui.input_numeric("overlay_range_middle", "Middle", INTERVAL_PERCENTS[1], min=50, max=99.9, step=1),
+                    ui.input_numeric("overlay_range_wide", "Widest", INTERVAL_PERCENTS[2], min=50, max=99.9, step=1),
+                    col_widths=[4, 4, 4],
+                ),
                 ui.hr(),
                 ui.h6("4. Parameters"),
                 ui.input_select(
@@ -3215,10 +3239,13 @@ def make_app(
                 else:
                     ui.update_numeric(input_id, value=float(value))
 
-        def _start_gbm_tuning_job():
+        def _start_gbm_tuning_job(
+            positive_only: bool = False,
+        ):
             """Start the search on a background thread and return its job record. The Tuning tab polls the job, so
-            the Stop button and the progress stay responsive while it runs."""
-            feats, params, build_kwargs = _gbm_settings(False)
+            the Stop button and the progress stay responsive while it runs. With ``positive_only`` the rows whose
+            response is zero, negative or missing are left out of every trial."""
+            feats, params, build_kwargs = _gbm_settings(positive_only)
             if not feats:
                 ui.notification_show("Select at least one feature on the GBMs tab first.", type="warning")
                 return None
@@ -3285,8 +3312,27 @@ def make_app(
         @reactive.effect
         @reactive.event(input.gbm_tune_run, ignore_init=True)
         def _run_gbm_tuning():
-            """Start a tuning run. The Tuning tab's progress and results are handled by _poll_gbm_tuning."""
+            """Start a tuning run. The Tuning tab's progress and results are handled by _poll_gbm_tuning. A gamma
+            objective with rows that have no positive response asks first, as Build GBM does."""
+            if input.gbm_objective() == "gamma":
+                problem = gamma_rows_without_positive_response(d0, response(), weight(), "gamma")
+                if problem is not None:
+                    ui.modal_show(
+                        _positive_response_modal(
+                            problem[0], problem[1], "GBM", "gbm_tune_positive_ok", action="Tune"
+                        )
+                    )
+                    return
             job = _start_gbm_tuning_job()
+            if job is not None:
+                gbm_tune_job.set(job)
+
+        @reactive.effect
+        @reactive.event(input.gbm_tune_positive_ok)
+        def _run_gbm_tuning_positive():
+            """After the user agrees, tune on the rows with a response above 0. The data itself is not changed."""
+            ui.modal_remove()
+            job = _start_gbm_tuning_job(positive_only=True)
             if job is not None:
                 gbm_tune_job.set(job)
 
@@ -3660,6 +3706,22 @@ def make_app(
             """Table behind the GBM mean SHAP chart."""
             return render.DataGrid(_show(_label_weight_column(gbm_shap_summary(), weight())), height="300px")
 
+        @render_widget
+        def gbm_beeswarm():
+            """SHAP beeswarm for the most important features of the chosen GBM, on the filtered rows."""
+            model = _current(gbm_models, "gbm_model")
+            req(model.SHAP is not None)
+            labels = {f: feature_label(feat_df, f) for f in model.features}
+            return _json_safe_figure(
+                charts.shap_beeswarm_figure(
+                    d0,
+                    model,
+                    filt()["total"],
+                    max_features=int(input.gbm_bee_top() or 15),
+                    labels=labels,
+                )
+            )
+
         @reactive.calc
         def gbm_interaction_matrix():
             """Mean absolute SHAP interaction for each feature pair of the chosen GBM, on the filtered rows (sampled)."""
@@ -3997,6 +4059,20 @@ def make_app(
             overlay_candidate.set(overlay_candidates().get(input.overlay_feature_plot()))
             overlay_check_state.set(None)
 
+        def _ranges_from_inputs():
+            """The three ranges typed on the Overlays tab as a tuple, or None when they are not usable (no warning)."""
+            values = (input.overlay_range_narrow(), input.overlay_range_middle(), input.overlay_range_wide())
+            return None if check_interval_percents(values) else tuple(float(v) for v in values)
+
+        def overlay_percents():
+            """The ranges for a new calculation; warns and returns None when they are not usable."""
+            values = (input.overlay_range_narrow(), input.overlay_range_middle(), input.overlay_range_wide())
+            problem = check_interval_percents(values)
+            if problem:
+                ui.notification_show(f"Ranges: {problem}.", type="warning", duration=10)
+                return None
+            return tuple(float(v) for v in values)
+
         @reactive.effect
         @reactive.event(input.overlay_calc, ignore_init=True)
         async def _overlay_calculate():
@@ -4025,6 +4101,9 @@ def make_app(
                 _notify_error("Could not score the data with the base model", e)
                 return
             samples = int(input.overlay_samples() or 500)
+            percents = overlay_percents()
+            if percents is None:
+                return
             source = "unseen" if overlay_data() is not None else "training"
             candidates, skipped = {}, []
             with ui.Progress(min=0, max=len(features)) as progress:
@@ -4041,7 +4120,8 @@ def make_app(
                         keys = band_starts(train[feature], banding, levels, minimum, maximum)
                         suggestion = suggest(
                             band_table(actual, expected, keys),
-                            bootstrap_intervals(actual, expected, keys, samples=samples),
+                            bootstrap_intervals(actual, expected, keys, samples=samples, percents=percents),
+                            percents=percents,
                         )
                     except Exception:
                         skipped.append(feature)
@@ -4059,6 +4139,7 @@ def make_app(
                         "training_rows": len(train),
                         "response": response_name,
                         "source": source,
+                        "percents": percents,
                     }
                     progress.set(number, message="Calculating suggestions", detail=f"{feature} done")
                     await asyncio.sleep(0)
@@ -4098,9 +4179,10 @@ def make_app(
                     "Actual": s["A"].round(2).to_numpy(),
                     "Expected": s["E"].round(2).to_numpy(),
                     "A/E": s["AE"].round(4).to_numpy(),
-                    "99% range": [f"{lo:.3f} to {hi:.3f}" for lo, hi in zip(s["lo99"], s["hi99"])],
-                    "95% range": [f"{lo:.3f} to {hi:.3f}" for lo, hi in zip(s["lo95"], s["hi95"])],
-                    "90% range": [f"{lo:.3f} to {hi:.3f}" for lo, hi in zip(s["lo90"], s["hi90"])],
+                    **{
+                        range_label(tag): [f"{lo:.3f} to {hi:.3f}" for lo, hi in zip(s[f"lo{tag}"], s[f"hi{tag}"])]
+                        for tag in reversed(interval_tags(cand["percents"]))
+                    },
                     "Status": s["status"].to_numpy(),
                     "Relativity": s["relativity"]
                     .round(4)
@@ -4116,7 +4198,8 @@ def make_app(
             if cand is None:
                 return ui.p(
                     "Choose a base model, then press Calculate suggestions to calculate every feature. The suggestions use the "
-                    "in-sample data if loaded, otherwise the training rows. " + OVERLAY_RULE,
+                    "in-sample data if loaded, otherwise the training rows. "
+                    + interval_rule(_ranges_from_inputs() or INTERVAL_PERCENTS),
                     class_="text-muted small",
                 )
             if cand["levels"] is not None:
@@ -4125,7 +4208,7 @@ def make_app(
                 desc = f"banding {cand['banding']:g}"
             return ui.p(
                 f"{cand['model'].name}, feature {cand['feature']}, {desc}, from "
-                f"{cand['training_rows']:,} {cand['source']} rows. {OVERLAY_RULE} Edit the Relativity column to "
+                f"{cand['training_rows']:,} {cand['source']} rows. {interval_rule(cand['percents'])} Edit the Relativity column to "
                 "change any band; bands you don't change keep the suggested value.",
                 class_="text-muted small",
             )
@@ -4138,7 +4221,7 @@ def make_app(
             actual = train[item["response"]].to_numpy(dtype=float)
             keys = overlay.band_keys(train[overlay.feature])
             table = band_table(actual, expected, keys).join(
-                bootstrap_intervals(actual, expected, keys, samples=500), how="left"
+                bootstrap_intervals(actual, expected, keys, samples=500, percents=overlay.percents), how="left"
             )
             rel = np.array(
                 [
@@ -4149,8 +4232,8 @@ def make_app(
             )
             labels = [band_label(start, overlay.banding, overlay.levels or None) for start in table.index]
             return [
-                build_range_figure(table, labels, overlay.feature, overlay.base_name),
-                build_ae_figure(table, rel, labels, overlay.feature),
+                build_range_figure(table, labels, overlay.feature, overlay.base_name, overlay.percents),
+                build_ae_figure(table, rel, labels, overlay.feature, overlay.percents),
             ]
 
         def build_ae_figure(
@@ -4158,20 +4241,18 @@ def make_app(
             rel,
             labels,
             feature: str,
+            percents=INTERVAL_PERCENTS,
         ):
-            """A/E by band before and after the relativities (rel), with the shaded 99%, 95% and 90% ranges of the
+            """A/E by band before and after the relativities (rel), with the shaded central ranges of the
             adjusted A/E (the base ranges divided by the relativity) and the share of rows per band."""
+            tags = interval_tags(percents)
             actual, expected = s["A"].to_numpy(dtype=float), s["E"].to_numpy(dtype=float)
             ae_base = actual / expected
             ae_adjusted = actual / (expected * rel)
             go_ = charts._go()
             fig = go_.Figure()
-            # shaded 99%, 95% and 90% ranges of the adjusted A/E (the base ranges divided by the relativity)
-            for tag, colour in (
-                ("99", "rgba(148,103,189,0.16)"),
-                ("95", "rgba(255,127,14,0.24)"),
-                ("90", "rgba(44,160,44,0.34)"),
-            ):
+            # shaded ranges of the adjusted A/E (the base ranges divided by the relativity)
+            for tag, colour in zip(reversed(tags), _RANGE_SHADING):
                 lo = s[f"lo{tag}"].to_numpy(dtype=float) / rel
                 hi = s[f"hi{tag}"].to_numpy(dtype=float) / rel
                 fig.add_trace(
@@ -4181,7 +4262,7 @@ def make_app(
                         fill="toself",
                         fillcolor=colour,
                         line=dict(width=0),
-                        name=f"{tag}% range",
+                        name=range_label(tag),
                         hoverinfo="skip",
                     )
                 )
@@ -4249,24 +4330,22 @@ def make_app(
             rel_by_start = edited_relativities()
             rel = np.array([rel_by_start.get(float(start)) or 1.0 for start in s.index], dtype=float)
             labels = [band_label(start, cand["banding"], cand["levels"]) for start in s.index]
-            return _json_safe_figure(build_ae_figure(s, rel, labels, cand["feature"]))
+            return _json_safe_figure(build_ae_figure(s, rel, labels, cand["feature"], cand["percents"]))
 
         def build_range_figure(
             s,
             labels,
             feature: str,
             model_name: str,
+            percents=INTERVAL_PERCENTS,
         ):
-            """A/E by band with its 99% (thin), 95% and 90% (thicker) ranges, as on the Overlays tab."""
+            """A/E by band with its central ranges (widest thinnest, narrowest darkest), as on the Overlays tab."""
+            tags = interval_tags(percents)
             go_ = charts._go()
             ae = s["AE"].to_numpy(dtype=float)
             fig = go_.Figure()
-            # shaded areas for the 99%, 95% and 90% ranges (the 90% area is the darkest, inside the others)
-            for tag, colour in (
-                ("99", "rgba(148,103,189,0.16)"),
-                ("95", "rgba(255,127,14,0.24)"),
-                ("90", "rgba(44,160,44,0.34)"),
-            ):
+            # shaded areas for the central ranges (the narrowest is the darkest, inside the others)
+            for tag, colour in zip(reversed(tags), _RANGE_SHADING):
                 lo, hi = s[f"lo{tag}"].to_numpy(dtype=float), s[f"hi{tag}"].to_numpy(dtype=float)
                 fig.add_trace(
                     go_.Scatter(
@@ -4275,7 +4354,7 @@ def make_app(
                         fill="toself",
                         fillcolor=colour,
                         line=dict(width=0),
-                        name=f"{tag}% range",
+                        name=range_label(tag),
                         hoverinfo="skip",
                     )
                 )
@@ -4299,13 +4378,16 @@ def make_app(
                     line=dict(color=charts.PALETTE[0]),
                     marker=dict(size=9, color=charts.PALETTE[0], line=dict(color="white", width=1)),
                     customdata=np.column_stack(
-                        [s["n"].to_numpy(), s["lo99"], s["hi99"], s["lo95"], s["hi95"], s["lo90"], s["hi90"]]
+                        [s["n"].to_numpy()]
+                        + [s[f"{side}{tag}"].to_numpy(dtype=float) for tag in reversed(tags) for side in ("lo", "hi")]
                     ),
                     hovertemplate=(
                         "%{x}<br>A/E %{y:.4f}<br>rows %{customdata[0]:,.0f}<br>"
-                        "99%: %{customdata[1]:.3f} to %{customdata[2]:.3f}<br>"
-                        "95%: %{customdata[3]:.3f} to %{customdata[4]:.3f}<br>"
-                        "90%: %{customdata[5]:.3f} to %{customdata[6]:.3f}<extra></extra>"
+                        + "".join(
+                            f"{tag}%: %{{customdata[{2 * i + 1}]:.3f}} to %{{customdata[{2 * i + 2}]:.3f}}<br>"
+                            for i, tag in enumerate(reversed(tags))
+                        )
+                        + "<extra></extra>"
                     ),
                 )
             )
@@ -4330,12 +4412,12 @@ def make_app(
 
         @render_widget
         def overlay_range_plot():
-            """A/E by band with its 99% (thin), 95% and 90% (thicker) ranges, coloured by the rule's status."""
+            """A/E by band with its central ranges (widest thinnest, narrowest darkest), coloured by the rule's status."""
             cand = overlay_candidate()
             req(cand is not None)
             s = cand["suggestion"]
             labels = [band_label(start, cand["banding"], cand["levels"]) for start in s.index]
-            return _json_safe_figure(build_range_figure(s, labels, cand["feature"], cand["model"].name))
+            return _json_safe_figure(build_range_figure(s, labels, cand["feature"], cand["model"].name, cand["percents"]))
 
         @render.data_frame
         def overlay_grid():
@@ -4360,7 +4442,7 @@ def make_app(
         @reactive.effect
         @reactive.event(input.overlay_check, ignore_init=True)
         def _overlay_check():
-            """Check the edited relativities: warn about values outside the 99% range and 'Adjust' bands left at 1, and show the balanced A/E."""
+            """Check the edited relativities: warn about values outside the widest range and 'Adjust' bands left at 1, and show the balanced A/E."""
             cand = overlay_candidate()
             if cand is None:
                 ui.notification_show("Calculate the suggestions first.", type="warning")
@@ -4370,10 +4452,11 @@ def make_app(
             rel = np.array([relativities.get(float(start)) or 1.0 for start in s.index])
             adjusted_expected = s["E"].to_numpy() * rel
             warnings = check_relativities(relativities)
-            for start, r, lo, hi, status in zip(s.index, rel, s["lo99"], s["hi99"], s["status"]):
+            widest = interval_tags(cand["percents"])[-1]
+            for start, r, lo, hi, status in zip(s.index, rel, s[f"lo{widest}"], s[f"hi{widest}"], s["status"]):
                 label = band_label(start, cand["banding"], cand["levels"])
                 if r != 1.0 and (r < lo or r > hi):
-                    warnings.append(f"{label}: relativity {r:.3f} is outside its 99% range ({lo:.3f} to {hi:.3f}).")
+                    warnings.append(f"{label}: relativity {r:.3f} is outside its {range_label(widest)} ({lo:.3f} to {hi:.3f}).")
                 if status == "Adjust" and r == 1.0:
                     warnings.append(f"{label}: the rule says adjust, but the relativity is 1.")
             overlay_check_state.set({"total": float(s["A"].sum() / adjusted_expected.sum()), "warnings": warnings})
@@ -4421,6 +4504,8 @@ def make_app(
                 levels=cand["levels"] or [],
                 minimum=cand.get("minimum"),
                 maximum=cand.get("maximum"),
+                percents=cand["percents"],
+                rule=interval_rule(cand["percents"]),
             )
             overlays.set(
                 overlays()

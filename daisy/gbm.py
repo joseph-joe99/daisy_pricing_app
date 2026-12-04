@@ -947,3 +947,20 @@ def top_interactions(matrix: pd.DataFrame, n: int = 10) -> pd.DataFrame:
         }
     )
     return top.sort_values("Mean |interaction|", ascending=False).head(n).reset_index(drop=True)
+
+
+def gamma_rows_without_positive_response(
+    d: pd.DataFrame,
+    response: str,
+    weight: str,
+    objective: str,
+) -> tuple[int, int] | None:
+    """(rows, total) the gamma objective cannot use, or None. Counts the same rows ``build_gbm`` refuses: rows with a
+    zero, negative or missing response among the rows the weight keeps."""
+    if objective != "gamma":
+        return None
+    rows_include = np.ones(len(d), bool) if weight == "N" else d[weight].to_numpy(float) > 0
+    raw = d[response].to_numpy(float)
+    response_ok = np.isfinite(raw) & (raw > 0)
+    count = int(np.sum(~(rows_include & response_ok)))
+    return (count, len(d)) if count else None

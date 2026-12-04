@@ -736,3 +736,76 @@ def interaction_heatmap_figure(matrix: pd.DataFrame, labels: dict | None = None)
         margin=dict(l=120, r=20, t=50, b=120),
     )
     return fig
+
+
+def shap_beeswarm_figure(
+    d: pd.DataFrame,
+    model,
+    rows_mask: np.ndarray,
+    max_features: int = 15,
+    labels: dict | None = None,
+    seed: int = 0,
+):
+    """SHAP beeswarm: one row of dots per feature (the most important first), each dot a sampled policy at its SHAP
+    value on the model's link scale. Colour is the policy's feature value, from its lowest to its highest rank, so
+    a feature whose high values push the prediction up shows red on the right. Dots are spread vertically at random
+    (not packed like the shap package's plot), so dense areas look wider than they are."""
+    go = _go()
+    labels = labels or {}
+    rows_mask = np.asarray(rows_mask, dtype=bool)
+    idx = np.asarray(model.SHAP_rows)
+    keep = rows_mask[idx]
+    shap_cols = [f for f in model.features if f"lgbm_SHAP_{f}" in model.SHAP.columns]
+    if not shap_cols or not keep.any():
+        return _no_rows_figure("SHAP beeswarm: no SHAP values in the selection")
+    importance = {f: np.nanmean(np.abs(model.SHAP[f"lgbm_SHAP_{f}"].to_numpy(float)[keep])) for f in shap_cols}
+    ordered = sorted(shap_cols, key=lambda f: -importance[f])[:max_features]
+    rng = np.random.default_rng(seed)
+    rows = d.iloc[idx][keep]
+    xs, ys, colours, texts, ticks, tick_labels = [], [], [], [], [], []
+    for position, feature in enumerate(ordered):
+        row_y = len(ordered) - position  # the most important feature sits at the top
+        shap_values = model.SHAP[f"lgbm_SHAP_{feature}"].to_numpy(float)[keep]
+        values = rows[feature]
+        ok = np.isfinite(shap_values) & values.notna().to_numpy()
+        if not ok.any():
+            continue
+        if pd.api.types.is_numeric_dtype(values) and not pd.api.types.is_bool_dtype(values):
+            rank = values.rank(pct=True).to_numpy(float)
+        else:
+            codes = pd.Series(values.astype(str)).astype("category").cat.codes.to_numpy(float)
+            rank = pd.Series(codes).rank(pct=True).to_numpy(float)
+        xs.extend(shap_values[ok])
+        ys.extend(row_y + rng.uniform(-0.35, 0.35, ok.sum()))
+        colours.extend(rank[ok])
+        texts.extend(f"{labels.get(feature, feature)}: {v}" for v in values[ok].astype(str))
+        ticks.append(row_y)
+        tick_labels.append(labels.get(feature, feature))
+    fig = go.Figure(
+        go.Scattergl(
+            x=xs,
+            y=ys,
+            mode="markers",
+            marker=dict(
+                color=colours,
+                colorscale="RdBu_r",
+                cmin=0,
+                cmax=1,
+                size=5,
+                opacity=0.6,
+                colorbar=dict(title="Feature value", tickvals=[0, 1], ticktext=["low", "high"], len=0.6),
+            ),
+            text=texts,
+            hovertemplate="%{text}<br>SHAP %{x:.4f}<extra></extra>",
+        )
+    )
+    fig.add_vline(x=0, line_dash="dot", line_color="grey")
+    fig.update_layout(
+        template="plotly_white",
+        title="SHAP beeswarm (link scale)",
+        xaxis_title="SHAP value (link scale; right = raises the prediction)",
+        yaxis=dict(tickvals=ticks, ticktext=tick_labels, range=[0.3, len(ordered) + 0.7]),
+        showlegend=False,
+        margin=dict(l=120, r=20, t=50, b=50),
+    )
+    return fig

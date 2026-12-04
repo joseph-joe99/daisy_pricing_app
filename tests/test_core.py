@@ -971,7 +971,7 @@ def test_zero_ae_band_keeps_relativity_one():
         },
         index=[0.0, 1.0],
     )
-    out = suggest(table, intervals)
+    out = suggest(table, intervals, percents=(90, 95, 99))
     assert out.loc[0.0, "status"] == "Adjust" and out.loc[0.0, "relativity"] == 1.0
     assert out.loc[1.0, "status"] == "Adjust" and out.loc[1.0, "relativity"] == pytest.approx(2.0)
 
@@ -3308,3 +3308,79 @@ def test_gbm_bundle_is_refused_when_data_or_settings_differ():
     assert "response" in gbm_bundle_problem(model, d, "x3", "N")
     assert "weight" in gbm_bundle_problem(model, d.assign(w=1.0), "y", "w")
     assert "not a Daisy GBM" in gbm_bundle_problem(object(), d, "y", "N")
+
+
+def test_gamma_rows_without_positive_response_counts_what_build_gbm_refuses():
+    from daisy.gbm import gamma_rows_without_positive_response
+
+    d = pd.DataFrame(
+        {"y": [1.0, 0.0, -2.0, np.nan, 3.0], "w": [1.0, 1.0, 1.0, 1.0, 0.0], "train_test": [0, 0, 1, 0, 1]}
+    )
+    # the zero-weight row is counted too, as build_gbm counts the rows it leaves out (bad response or weight)
+    assert gamma_rows_without_positive_response(d, "y", "w", "gamma") == (4, 5)
+    assert gamma_rows_without_positive_response(d, "y", "N", "gamma") == (3, 5)
+    assert gamma_rows_without_positive_response(d, "y", "w", "poisson") is None
+    clean = d.assign(y=[1.0, 2.0, 3.0, 4.0, 5.0], w=1.0)
+    assert gamma_rows_without_positive_response(clean, "y", "w", "gamma") is None
+
+
+def test_shap_beeswarm_orders_features_by_importance_and_skips_masked_rows():
+    from daisy import charts
+
+    rng = np.random.default_rng(3)
+    n = 60
+    d = pd.DataFrame({"big": rng.normal(size=n), "small": rng.normal(size=n), "cat": rng.choice(["a", "b"], n)})
+    shap = pd.DataFrame(
+        {
+            "lgbm_SHAP_big": d["big"].to_numpy() * 2.0,
+            "lgbm_SHAP_small": d["small"].to_numpy() * 0.1,
+            "lgbm_SHAP_cat": np.where(d["cat"] == "a", 0.01, -0.01),
+        }
+    )
+    model = SimpleNamespace(features=["big", "small", "cat"], SHAP=shap, SHAP_rows=np.arange(n))
+    mask = np.ones(n, bool)
+    mask[:10] = False
+    fig = charts.shap_beeswarm_figure(d, model, mask, max_features=2, labels={"big": "Big feature"})
+    trace = fig.data[0]
+    assert len(trace.x) == 2 * (n - 10)  # two features shown, masked rows left out
+    assert list(fig.layout.yaxis.ticktext) == ["Big feature", "small"]  # the most important feature is on top
+    assert fig.layout.yaxis.tickvals[0] > fig.layout.yaxis.tickvals[1]
+    empty = charts.shap_beeswarm_figure(d, model, np.zeros(n, bool))
+    assert len(empty.data) == 0
+
+
+def test_overlay_levels_tags_and_rule_all_come_from_interval_percents():
+    from daisy import overlay
+
+    assert overlay.TAGS == tuple(str(p) for p in overlay.INTERVAL_PERCENTS)
+    assert list(overlay.LEVELS) == [f"{p}%" for p in overlay.INTERVAL_PERCENTS]
+    assert overlay.WIDEST_TAG == overlay.TAGS[-1] and overlay.NARROWER_TAGS == overlay.TAGS[:-1]
+    for p, (low, high) in zip(overlay.INTERVAL_PERCENTS, overlay.LEVELS.values()):
+        assert (low, high) == ((100 - p) / 2, 100 - (100 - p) / 2)
+    assert f"{overlay.WIDEST_TAG}% range" in overlay.RULE
+    assert overlay.range_label("90") == "90% range"
+
+
+def test_overlay_ranges_can_be_set_per_calculation_and_are_validated():
+    from daisy import overlay
+
+    assert overlay.check_interval_percents((60, 90, 95)) is None
+    assert "three" in overlay.check_interval_percents((60, 90))
+    assert "rise" in overlay.check_interval_percents((90, 60, 95))
+    assert "50%" in overlay.check_interval_percents((40, 90, 95))
+    assert "numbers" in overlay.check_interval_percents((None, 90, 95))
+    assert overlay.interval_tags((60, 90, 95)) == ("60", "90", "95")
+    assert overlay.interval_levels((60, 90, 95))["60%"] == (20.0, 80.0)
+    rule = overlay.interval_rule((60, 90, 95))
+    assert "95% range lies entirely" in rule and "90% or 60% range" in rule
+
+    rng = np.random.default_rng(4)
+    keys = np.repeat([0.0, 1.0], 300)
+    expected = np.ones(600)
+    actual = rng.poisson(np.where(keys == 0, 1.0, 1.5)).astype(float)
+    table = overlay.band_table(actual, expected, keys)
+    intervals = overlay.bootstrap_intervals(actual, expected, keys, samples=300, percents=(60, 90, 95))
+    assert {"lo60", "hi60", "lo90", "lo95"} <= set(intervals.columns)
+    out = overlay.suggest(table, intervals, percents=(60, 90, 95))
+    assert set(out["status"]) <= {"Adjust", "Review", "Keep at 1"}
+    assert out.loc[1.0, "status"] == "Adjust"  # A/E 1.5 is outside its widest (95%) range
