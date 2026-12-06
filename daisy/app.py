@@ -63,6 +63,7 @@ from .scoring import (
     iter_csv_chunks,
     model_objective,
     read_gbm_pickle,
+    ratebook_weight_basis,
     read_ratebook,
     score_metrics,
     score_ratebook,
@@ -3040,7 +3041,14 @@ def make_app(
             """Ratebook tables, one per feature, for the chosen GLM."""
             spec_version()
             m = _current(glm_models, "glm_model")
-            return tabulate_model(d0, lambda x: m.predict(x), m.features(d0.columns), feat_df, link=m.link)
+            return tabulate_model(
+                d0,
+                lambda x: m.predict(x),
+                m.features(d0.columns),
+                feat_df,
+                link=m.link,
+                pairs=m.interaction_pairs(d0.columns),
+            )
 
         @render_widget
         def glm_rb_plot():
@@ -5103,7 +5111,11 @@ def make_app(
                                 input.score_weight() or "N",
                                 objective,
                                 power or 1.5,
-                                weight_basis=model_weight_basis(loaded["model"]),
+                                weight_basis=(
+                                    ratebook_weight_basis(loaded["model"])
+                                    if loaded["kind"] == "ratebook"
+                                    else model_weight_basis(loaded["model"])
+                                ),
                             )
                         except Exception as e:
                             metrics_error = str(e)

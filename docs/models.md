@@ -73,8 +73,59 @@ and banding from the feature specification, up to 2,000 levels per feature. Beyo
 multiple of the banding, so the levels still fall on the specified banding.
 
 Scoring a ratebook (see [scoring](scoring.md)) multiplies the base prediction by the relativity of each feature's
-level. Numeric features use the band that starts at the nearest ratebook level at or below the value, and unseen
-levels use a relativity of 1.
+level, and by the interaction factor for each interacting pair (see below). Numeric features use the band that starts
+at the nearest ratebook level at or below the value, and unseen levels use a relativity of 1.
+
+### How a ratebook is produced
+
+Each feature is tabulated on its own, with every other feature held at its base level:
+
+1. **Base level.** The base level comes from the feature specification if one is set. Otherwise a numeric feature
+   uses its median, and a categorical feature uses its most common level.
+2. **Levels.** Numeric features run from the specification's min to max in steps of its banding (the data's min and
+   max fill in a missing bound, and a banding is guessed when none is set). Categorical features use their observed
+   levels, sorted.
+3. **Prediction.** The model predicts a base row, where every feature is at its base level, to give the base
+   prediction. It then predicts a grid of rows for each feature, varying only that feature across its levels.
+4. **Relativity.** Each level's relativity is its prediction divided by the base prediction.
+
+For an additive log-link GLM without interactions this is exact, because the prediction is a product of the feature
+relativities. For a GBM it is an approximation: interactions between features are not captured, so the ratebook can
+differ from the model's prediction for rows that combine features.
+
+### Interactions in a GLM ratebook
+
+A GLM term that uses two features (for example `x * C(g)`) is written as an **interaction sheet**, named `x x g`, with
+one row per pair of levels:
+
+`factor(a, b) = prediction(a, b) / (base prediction x relativity(a) x relativity(b))`
+
+The factor is 1 where the features do not interact. Scoring multiplies the base prediction by the one-way relativities
+and by the factor for the pair of levels each row matches, so the ratebook reproduces the GLM on the grid of levels.
+Between grid levels a numeric value takes the nearest band, as it does for the one-way relativities.
+
+A term that uses three or more features cannot be written this way, so the export refuses the model. A pair sheet has
+one row per combination of levels, so the export refuses any pair with more than 250,000 combinations; widen the
+banding of one of the features to reduce it.
+
+## SHAP relativities
+
+The **SHAP Relativities** tab of a GBM shows the average effect of each band of one feature on the prediction.
+
+1. **SHAP values.** When the GBM is built, LightGBM computes a SHAP value for each feature on each row, on the link
+   scale. The "SHAP values" setting chooses how many rows get them: 10k (a sample), All or None. The rows sampled are
+   kept with the model. Linear-tree models have no SHAP values.
+2. **Rows.** The tab uses the SHAP rows that pass the current filters and have a weight above 0.
+3. **Bands.** A numeric feature is banded with the Banding value, which starts from the specification's banding. A
+   categorical feature uses its levels.
+4. **Centring.** The SHAP values are centred on their weighted average over the rows used, so the average effect is
+   zero on the link scale.
+5. **Relativity.** For a log-link model, each centred value is turned into a relativity with exp(). Each band shows the
+   weighted mean of those relativities, with its weight and count. For other links the centred values are shown as
+   they are, labelled "Mean centered SHAP".
+
+Because the centring uses the weighted average of the SHAP values, not of the relativities, the weighted average of
+the relativities is not guaranteed to be exactly 1. With a 10k sample, the figures are estimates from that sample.
 
 ## Model bundles and model files
 

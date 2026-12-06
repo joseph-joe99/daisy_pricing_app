@@ -2289,6 +2289,82 @@ def test_models_apply_their_treatments_to_any_data(d):
     assert untreated.design.treatments == {} and "driver_age" in untreated.fit.columns
 
 
+def _ratebook_interaction_data(n=800, seed=7):
+    """Gamma data where the effect of x differs by group g, so x and g interact."""
+    rng = np.random.default_rng(seed)
+    x = rng.integers(0, 6, n).astype(float)
+    g = rng.choice(["a", "b", "c"], n)
+    z = rng.integers(0, 3, n).astype(float)
+    mu = np.exp(0.1 * x + 0.3 * (g == "b") + 0.4 * x * (g == "b") - 0.2 * (g == "c") + 0.1 * z)
+    y = mu * rng.gamma(4.0, 0.25, n)
+    d = pd.DataFrame({"x": x, "g": pd.Categorical(g), "z": z, "y": y, "N": 1.0, "train_test": 0})
+    return d
+
+
+def _ratebook_interaction_spec():
+    return pd.DataFrame(
+        {"feature": ["x", "g", "z"], "min": ["0", "", ""], "max": ["5", "", ""], "banding": ["1", "", ""]}
+    )
+
+
+def _ratebook_grid_rows(d):
+    """Every x level 0 to 5 with every g level, the other columns as in the first row of the data."""
+    rows = pd.concat([d.iloc[[0]]] * 18, ignore_index=True)
+    rows["x"] = np.repeat(np.arange(6.0), 3)
+    rows["g"] = pd.Categorical(np.tile(["a", "b", "c"], 6), categories=["a", "b", "c"])
+    return rows
+
+
+def test_interaction_ratebook_reproduces_the_glm_on_the_grid(tmp_path):
+    from daisy.scoring import read_ratebook, score_ratebook
+
+    d = _ratebook_interaction_data()
+    m = build_glm(d, "y", "N", "x * C(g) + z", "gamma")
+    pairs = m.interaction_pairs(d.columns)
+    assert pairs == [("x", "g")]
+    rows = _ratebook_grid_rows(d)
+    tables = tabulate_model(d, m.predict, m.features(d.columns), _ratebook_interaction_spec(), link=m.link, pairs=pairs)
+    rb = read_ratebook(write_ratebook_excel(tables, str(tmp_path / "rb.xlsx"), "t"))
+    assert [(a, b) for a, b, _ in rb.interactions] == [("x", "g")]
+    scored, _ = score_ratebook(rb, rows)
+    np.testing.assert_allclose(scored, m.predict(rows), rtol=1e-9)
+    # without the pair sheet the one-way ratebook misses the interaction
+    plain = tabulate_model(d, m.predict, m.features(d.columns), _ratebook_interaction_spec(), link=m.link)
+    rb_plain = read_ratebook(write_ratebook_excel(plain, str(tmp_path / "plain.xlsx"), "t"))
+    assert not rb_plain.interactions
+    assert not np.allclose(score_ratebook(rb_plain, rows)[0], m.predict(rows), rtol=1e-6)
+
+
+def test_ratebook_without_a_recorded_weight_basis_still_gets_metrics():
+    from daisy.scoring import Ratebook, ratebook_weight_basis, score_metrics
+
+    rng = np.random.default_rng(1)
+    n = 300
+    d = pd.DataFrame({"claim": rng.gamma(2.0, 100.0, n), "N": 1.0})
+    predictions = np.full(n, d["claim"].mean())
+    no_basis = Ratebook(100.0, {}, {}, "rb", None, "N")
+    assert ratebook_weight_basis(no_basis) == "average"
+    assert ratebook_weight_basis(Ratebook(100.0, {}, {}, "rb", "rate_weighted", "N")) == "total"
+    metrics = score_metrics(d, "claim", predictions, "N", "gamma", 1.5, weight_basis=ratebook_weight_basis(no_basis))
+    assert "PoDE" in metrics.columns and np.isfinite(metrics["PoDE"].iloc[0])
+
+
+def test_spline_scoring_outside_the_fitted_range_names_the_feature():
+    d = _ratebook_interaction_data()
+    m = build_glm(d, "y", "N", "bs(x, df=4) + C(g)", "gamma")
+    beyond = d.iloc[[0]].copy()
+    beyond["x"] = 40.0  # the fitted range is 0 to 5
+    with pytest.raises(ValueError, match=r"x: 1 rows outside the fitted range 0 to 5.*capped"):
+        m.predict(beyond)
+
+
+def test_interaction_ratebook_refuses_a_term_with_three_features():
+    d = _ratebook_interaction_data()
+    m = build_glm(d, "y", "N", "x * C(g) * z", "gamma")
+    with pytest.raises(ValueError, match="two features only"):
+        m.interaction_pairs(d.columns)
+
+
 def test_export_uses_the_chart_limits_and_specification_bins():
     from daisy.report import export_line_bar_plots
 
