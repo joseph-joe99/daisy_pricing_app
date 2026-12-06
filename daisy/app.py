@@ -57,7 +57,15 @@ from .gbm import (
 from .glm import GLM_OBJECTIVES, build_glm, formula_from_import, formula_to_text
 from .filedialog import pick_file
 from .glm_builder import builder_ui, feature_chips
-from .tuning import SEARCH_SPACE, read_best_parameters, request_stop, trials_figure, tune_gbm
+from .tuning import (
+    COLUMN_FOLD_METHODS,
+    FOLD_METHODS,
+    SEARCH_SPACE,
+    read_best_parameters,
+    request_stop,
+    trials_figure,
+    tune_gbm,
+)
 from .ratebook import check_ratebook_link, tabulate_model, write_ratebook_excel
 from .scoring import (
     iter_csv_chunks,
@@ -1084,40 +1092,94 @@ def make_app(
                         ".tune-actions { display: flex; align-items: center; justify-content: space-between;"
                         " gap: .75rem; margin: .25rem 0 .75rem 0; flex-wrap: wrap; min-width: 34rem; }"
                         ".tune-actions .shiny-input-container { margin-bottom: 0; }"
+                        ".tune-section { padding: .5rem 0 .75rem 0; border-top: 1px solid #dee2e6; }"
+                        ".tune-section:first-child { border-top: 0; padding-top: 0; }"
+                        ".tune-section-title { font-weight: 600; margin-bottom: .35rem; }"
                     ),
                     ui.div(
+                        # 1. How each trial is validated. Only the options for the chosen method show.
                         ui.div(
-                            ui.input_numeric("gbm_tune_trials", "Trials", 30, min=2, max=500),
-                            ui.input_numeric("gbm_tune_holdout", "Validation share", 0.2, min=0.05, max=0.5, step=0.05),
-                            ui.input_numeric("gbm_tune_seed", "Seed", 1, min=0),
-                            ui.tooltip(
-                                ui.input_numeric("gbm_tune_timeout", "Timeout (s)", 0, min=0, step=30),
-                                "Stop the search after this many seconds. 0 means no limit.",
+                            ui.tags.div("1. Validation", class_="tune-section-title"),
+                            ui.input_radio_buttons(
+                                "gbm_tune_split",
+                                "Method",
+                                {"cv": "Cross-validation", "holdout": "Single validation split"},
+                                selected="cv",
+                                inline=True,
                             ),
-                            class_="tune-controls-grid",
+                            ui.panel_conditional(
+                                "input.gbm_tune_split === 'cv'",
+                                ui.div(
+                                    ui.div(
+                                        ui.panel_conditional(
+                                            "input.gbm_tune_fold_by !== 'column'",
+                                            ui.input_numeric("gbm_tune_folds", "Folds", 5, min=2, max=20),
+                                        ),
+                                        ui.input_select(
+                                            "gbm_tune_fold_by", "Fold assignment", FOLD_METHODS, selected="random"
+                                        ),
+                                        ui.panel_conditional(
+                                            "['group', 'time', 'column'].includes(input.gbm_tune_fold_by)",
+                                            ui.input_select("gbm_tune_fold_column", "Column", choices=all_cols),
+                                        ),
+                                        class_="tune-controls-grid",
+                                    ),
+                                    ui.p(
+                                        "Each trial is scored by the mean validation loss over the folds.",
+                                        class_="text-muted small mb-0",
+                                    ),
+                                ),
+                            ),
+                            ui.panel_conditional(
+                                "input.gbm_tune_split === 'holdout'",
+                                ui.div(
+                                    ui.input_numeric(
+                                        "gbm_tune_holdout", "Validation share", 0.2, min=0.05, max=0.5, step=0.05
+                                    ),
+                                    class_="tune-controls-grid",
+                                ),
+                            ),
+                            class_="tune-section",
                         ),
+                        # 2. How the search runs.
                         ui.div(
+                            ui.tags.div("2. Search", class_="tune-section-title"),
+                            ui.div(
+                                ui.input_numeric("gbm_tune_trials", "Trials", 30, min=2, max=500),
+                                ui.input_numeric("gbm_tune_seed", "Seed", 1, min=0),
+                                ui.tooltip(
+                                    ui.input_numeric("gbm_tune_timeout", "Timeout (s)", 0, min=0, step=30),
+                                    "Stop the search after this many seconds. 0 means no limit.",
+                                ),
+                                class_="tune-controls-grid",
+                            ),
                             ui.input_radio_buttons(
                                 "gbm_tune_method",
-                                "Search",
+                                "Method",
                                 {"tpe": "Bayesian (TPE)", "random": "Random"},
                                 selected="tpe",
                                 inline=True,
                             ),
+                            ui.accordion(
+                                ui.accordion_panel("Search ranges", *_tuning_range_ui()),
+                                id="gbm_tune_ranges",
+                                open=False,
+                            ),
+                            class_="tune-section",
+                        ),
+                        # 3. Run, stop, and apply the results.
+                        ui.div(
+                            ui.tags.div("3. Run", class_="tune-section-title"),
                             ui.div(
                                 ui.input_action_button("gbm_tune_run", "Run tuning", class_="btn-primary"),
+                                ui.input_action_button("gbm_tune_stop", "Stop and save", class_="ms-1"),
                                 ui.input_action_button("gbm_tune_restore", "Restore", class_="ms-1"),
-                            ui.input_action_button("gbm_tune_stop", "Stop and save", class_="ms-1"),
-                            ui.input_action_button("gbm_tune_load", "Load best parameters...", class_="ms-1"),
+                                ui.input_action_button("gbm_tune_load", "Load best parameters...", class_="ms-1"),
+                                class_="tune-actions",
                             ),
-                            class_="tune-actions",
+                            class_="tune-section",
                         ),
                         class_="tune-controls",
-                    ),
-                    ui.accordion(
-                        ui.accordion_panel("Search ranges", *_tuning_range_ui()),
-                        id="gbm_tune_ranges",
-                        open=False,
                     ),
                     ui.output_text("gbm_tune_status"),
                     output_widget("gbm_tune_plot", height="420px"),
@@ -1210,7 +1272,7 @@ def make_app(
                 ),
                 ui.nav_panel(
                     "Beeswarm",
-                    ui.output_text("gbm_shap_note"),
+                    ui.output_text("gbm_beeswarm_note"),
                     ui.input_numeric("gbm_bee_top", "Features shown", 15, min=3, max=40),
                     output_widget("gbm_beeswarm", height="560px"),
                 ),
@@ -3260,7 +3322,13 @@ def make_app(
             try:
                 n_trials = int(input.gbm_tune_trials())
                 seed = int(input.gbm_tune_seed())
+                split = input.gbm_tune_split()
+                folds = int(input.gbm_tune_folds())
                 holdout = float(input.gbm_tune_holdout())
+                fold_by = input.gbm_tune_fold_by()
+                fold_column = input.gbm_tune_fold_column() if fold_by in COLUMN_FOLD_METHODS else None
+                if split == "cv" and fold_by in COLUMN_FOLD_METHODS and fold_column not in all_cols:
+                    raise ValueError(f"choose a column for the {FOLD_METHODS[fold_by].lower()} folds")
                 timeout = float(input.gbm_tune_timeout() or 0) or None
                 method = input.gbm_tune_method()
                 ranges = _tuning_ranges_from_inputs(input)
@@ -3296,6 +3364,10 @@ def make_app(
                         params,
                         n_trials=n_trials,
                         seed=seed,
+                        split=split,
+                        folds=folds,
+                        fold_by=fold_by,
+                        fold_column=fold_column,
                         holdout=holdout,
                         method=method,
                         ranges=ranges,
@@ -3670,9 +3742,8 @@ def make_app(
             else:
                 ui.update_numeric("gbm_shap_banding", value=0)
 
-        @render.text
-        def gbm_shap_note():
-            """Note under the GBM SHAP chart: whether SHAP values exist and how they are scaled."""
+        def _shap_note_text() -> str:
+            """Note under the GBM SHAP charts: whether SHAP values exist and how they are scaled."""
             models = gbm_models()
             selected = input.gbm_model()
             if not models or not selected:
@@ -3683,6 +3754,16 @@ def make_app(
             if model.link != "log":
                 return "Mean centered SHAP contributions are shown on the model's link scale."
             return "Mean SHAP relativities are centered on the filtered SHAP sample."
+
+        @render.text
+        def gbm_shap_note():
+            """Note under the SHAP Relativities chart."""
+            return _shap_note_text()
+
+        @render.text
+        def gbm_beeswarm_note():
+            """Note under the beeswarm chart."""
+            return _shap_note_text()
 
         @reactive.calc
         def gbm_shap_summary():

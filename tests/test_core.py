@@ -33,7 +33,7 @@ from daisy.gbm import (
 from daisy.ratebook import _grid, check_ratebook_link
 from daisy.weights import zero_weight_predictions
 from daisy.specs import ensure_overlays_valid, overlays_valid_features, specification_template
-from daisy.tuning import SEARCH_SPACE, tune_gbm, validation_split
+from daisy.tuning import SEARCH_SPACE, _validation_loss, cv_splits, tune_gbm, validation_split
 
 
 @pytest.fixture(scope="module")
@@ -3075,6 +3075,146 @@ def test_validation_split_rejects_bad_share_and_no_training_rows():
         validation_split(d.assign(train_test=1), seed=1, holdout=0.2)
 
 
+def test_cv_splits_cover_each_training_row_once_and_leave_out_test_rows():
+    d = _tuning_data()
+    splits = cv_splits(d, seed=4, folds=3)
+    assert len(splits) == 3
+    train_rows = int((d["train_test"] == 0).sum())
+    held = [int(s["train_test"].sum()) for s in splits]
+    assert sum(held) == train_rows  # every training row is validated in exactly one fold
+    for s in splits:
+        assert len(s) == train_rows  # test rows are dropped from every fold
+        assert 0 < s["train_test"].sum() < len(s)
+    again = cv_splits(d, seed=4, folds=3)
+    assert all(a["train_test"].equals(b["train_test"]) for a, b in zip(splits, again))
+
+
+def test_cv_splits_reject_too_few_folds_or_rows():
+    d = _tuning_data()
+    with pytest.raises(ValueError):
+        cv_splits(d, seed=1, folds=1)
+    with pytest.raises(ValueError):
+        cv_splits(d.assign(train_test=1), seed=1, folds=3)
+
+
+def test_cv_splits_grouped_keeps_each_group_in_one_fold():
+    d = _tuning_data(n=600)
+    d["policy"] = np.arange(len(d)) // 3  # three rows per policy
+    splits = cv_splits(d, seed=5, folds=4, method="group", column="policy")
+    train = d[d["train_test"] == 0]
+    for policy, rows in train.groupby("policy"):
+        in_fold = [int(s.loc[s["policy"] == policy, "train_test"].iloc[0]) for s in splits if (s["policy"] == policy).any()]
+        assert sum(in_fold) == 1, policy  # exactly one fold holds this policy out
+    held = [int(s["train_test"].sum()) for s in splits]
+    assert sum(held) == int((d["train_test"] == 0).sum())
+    assert all(h > 0 for h in held)
+    again = cv_splits(d, seed=5, folds=4, method="group", column="policy")
+    assert all(a["train_test"].equals(b["train_test"]) for a, b in zip(splits, again))
+
+
+def test_cv_splits_grouped_rejects_missing_column_and_too_few_groups():
+    d = _tuning_data(n=600)
+    with pytest.raises(ValueError, match="no column"):
+        cv_splits(d, seed=1, folds=3, method="group", column="nope")
+    d["policy"] = 0
+    with pytest.raises(ValueError, match="groups"):
+        cv_splits(d, seed=1, folds=3, method="group", column="policy")
+
+
+def test_cv_splits_stratified_balances_the_response_across_folds():
+    d = _tuning_data(n=900)
+    d["claim"] = (np.random.default_rng(3).random(len(d)) < 0.08).astype(float)  # rare claims
+    splits = cv_splits(d, seed=6, folds=5, method="stratified", response="claim")
+    counts = [int(s.loc[s["train_test"] == 1, "claim"].sum()) for s in splits]
+    assert max(counts) - min(counts) <= 2  # each stratum is dealt out evenly across the folds
+    rates = [s.loc[s["train_test"] == 1, "claim"].mean() for s in splits]
+    assert max(rates) - min(rates) < 0.03
+
+
+def test_cv_splits_time_blocks_hold_contiguous_periods():
+    d = _tuning_data(n=600)
+    d["accident_date"] = pd.Timestamp("2020-01-01") + pd.to_timedelta(np.random.default_rng(4).permutation(600), unit="D")
+    splits = cv_splits(d, seed=1, folds=4, method="time", column="accident_date")
+    spans = []
+    for s in splits:  # cv_splits returns the training rows with a fresh index, so line them up by position
+        held = s.loc[s["train_test"] == 1, "accident_date"]
+        spans.append((held.min(), held.max()))
+    for (_, hi), (lo, _) in zip(spans, spans[1:]):
+        assert hi <= lo  # each fold is a period that ends before the next one starts
+
+
+def test_cv_splits_column_uses_each_value_as_a_fold():
+    d = _tuning_data(n=600)
+    d["fold"] = np.arange(len(d)) % 3
+    splits = cv_splits(d, seed=1, folds=9, method="column", column="fold")  # folds is ignored
+    assert len(splits) == 3
+    for k, s in enumerate(splits):
+        assert set(s.loc[s["train_test"] == 1, "fold"]) == {k}
+
+
+def test_cv_splits_column_rejects_one_value_and_too_many_values():
+    d = _tuning_data(n=600)
+    d["fold"] = 0
+    with pytest.raises(ValueError, match="at least 2"):
+        cv_splits(d, seed=1, folds=3, method="column", column="fold")
+    d["fold"] = np.arange(len(d))
+    with pytest.raises(ValueError, match="at most"):
+        cv_splits(d, seed=1, folds=3, method="column", column="fold")
+
+
+def test_cv_splits_reject_unknown_method_and_missing_response():
+    d = _tuning_data()
+    with pytest.raises(ValueError, match="fold assignment"):
+        cv_splits(d, seed=1, folds=3, method="nonsense")
+    with pytest.raises(ValueError, match="response"):
+        cv_splits(d, seed=1, folds=3, method="stratified")
+
+
+def test_tune_gbm_runs_with_each_fold_method():
+    d = _tuning_data(n=600)
+    d["fold"] = np.arange(len(d)) % 3
+    d["when"] = np.arange(len(d)).astype(float)
+    for method, column in [("random", None), ("stratified", None), ("time", "when"), ("column", "fold")]:
+        result = tune_gbm(
+            d, "y", "N", ["x1", "x2"], BASELINE, n_trials=2, seed=1, fold_by=method, fold_column=column,
+            save_dir=None,
+        )
+        assert result.best_value <= result.baseline_value, method
+
+
+def test_tune_gbm_holdout_split_scores_the_single_validation_share():
+    from daisy.gbm import build_gbm
+
+    d = _tuning_data()
+    result = tune_gbm(d, "y", "N", ["x1", "x2"], BASELINE, n_trials=2, seed=2, split="holdout", holdout=0.2, save_dir=None)
+    split = validation_split(d, seed=2, holdout=0.2)
+    assert result.validation_rows == int(split["train_test"].sum())
+    model = build_gbm(split, "y", "N", ["x1", "x2"], BASELINE, shap_sample="No")
+    assert result.baseline_value == pytest.approx(_validation_loss(model))
+
+
+def test_tune_gbm_rejects_unknown_validation_method():
+    with pytest.raises(ValueError, match="validation method"):
+        tune_gbm(_tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=2, split="loo", save_dir=None)
+
+
+def test_tune_gbm_with_cross_validation_scores_by_mean_fold_loss():
+    d = _tuning_data()
+    baseline = dict(BASELINE)
+    result = tune_gbm(d, "y", "N", ["x1", "x2"], baseline, n_trials=3, seed=2, folds=3, save_dir=None)
+    assert result.n_trials == 3
+    assert result.best_value <= result.baseline_value
+    assert result.validation_rows > 0 and result.training_rows > 0
+    # the score of the starting settings is the mean of its fold losses, rebuilt here from the same folds
+    from daisy.gbm import build_gbm
+
+    losses = []
+    for split in cv_splits(d, seed=2, folds=3):
+        model = build_gbm(split, "y", "N", ["x1", "x2"], baseline, shap_sample="No")
+        losses.append(_validation_loss(model))
+    assert result.baseline_value == pytest.approx(float(np.mean(losses)))
+
+
 def test_tune_gbm_returns_settings_in_range_and_no_worse_than_baseline():
     d = _tuning_data()
     baseline = {
@@ -3186,7 +3326,10 @@ def test_crash_keeps_the_best_so_far_and_saves_it(tmp_path, monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(tuning, "build_gbm", flaky)
-    result = tune_gbm(_tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=10, seed=1, save_dir=tmp_path)
+    # holdout split: the crash is counted in build_gbm calls, so one build per trial keeps the crash after a finished trial
+    result = tune_gbm(
+        _tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=10, seed=1, split="holdout", save_dir=tmp_path
+    )
     assert result.stop_reason == "error"
     assert "simulated crash" in result.error
     assert result.best_params
@@ -3272,7 +3415,9 @@ def test_keyboard_interrupt_saves_the_best_so_far(tmp_path, monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(tuning, "build_gbm", interrupted)
-    result = tune_gbm(_tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=10, seed=1, save_dir=tmp_path)
+    result = tune_gbm(
+        _tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=10, seed=1, split="holdout", save_dir=tmp_path
+    )
     assert result.stop_reason == "interrupted"
     record, _, _ = _bundle(result.saved_to)
     assert record["best_params"] == result.best_params

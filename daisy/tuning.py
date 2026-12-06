@@ -1,12 +1,15 @@
 """Hyperparameter tuning for LightGBM models (Optuna: Bayesian TPE or random search).
 
-The search only sees the training rows. A seeded share of them is held out as a validation set, and the test rows
-(train_test == 1) are never used, so the test metrics of the final model are not used to choose its settings.
+The search only sees the training rows. The test rows (train_test == 1) are never used, so the test metrics of the
+final model are not used to choose its settings.
 
-Each trial is a full ``build_gbm`` run with early stopping on the validation rows, so the offset, weight basis,
-monotonicity, interaction groups and treatments behave exactly as they do in the final model. The score is the
-validation loss at the best iteration of the trial. The starting settings (the ones on the GBMs tab when the tuning
-starts) are run first, so the result always says how much the search improved on them.
+The training rows are split into ``folds`` seeded folds (cross-validation). Each trial builds one GBM per fold, each
+with early stopping on its held-out fold, and the trial's score is the mean of the fold validation losses. Every
+fold build is a full ``build_gbm`` run, so the offset, weight basis, monotonicity, interaction groups and treatments
+behave exactly as they do in the final model. Each fold's loss is taken at its best iteration. With ``folds < 2`` the
+search falls back to a single seeded hold-out share of the training rows (``holdout``). The starting settings (the
+ones on the GBMs tab when the tuning starts) are run first, so the result always says how much the search improved
+on them.
 
 A run stops at the trial limit, at the time limit, or when something outside the trials fails. Whichever way it
 stops, the best settings found so far are written to a JSON file in ``save_dir``.
@@ -43,6 +46,7 @@ SEARCH_SPACE = {
     "lambda_l2": ("float", 0.0, 10.0, False),
 }
 METHODS = ("tpe", "random")
+SPLITS = ("cv", "holdout")  # how a trial is scored: cross-validation folds, or one held-out validation share
 # the project folder (the one holding pyproject.toml) when Daisy runs from its source; otherwise the folder it runs from
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = _PROJECT_ROOT if (_PROJECT_ROOT / "pyproject.toml").exists() else Path.cwd()
@@ -114,6 +118,101 @@ def validation_split(d: pd.DataFrame, seed: int, holdout: float) -> pd.DataFrame
     out = train.copy()
     out["train_test"] = is_validation.astype(int)
     return out
+
+
+FOLD_METHODS = {
+    "random": "Random",
+    "group": "Keep groups together",
+    "stratified": "Stratified by response",
+    "time": "Blocks by time",
+    "column": "From a fold column",
+}
+COLUMN_FOLD_METHODS = ("group", "time", "column")  # the methods that read a column of the data
+MAX_COLUMN_FOLDS = 20  # a fold column may give at most this many folds (each one is a full set of builds per trial)
+
+
+def cv_splits(
+    d: pd.DataFrame,
+    seed: int,
+    folds: int,
+    method: str = "random",
+    column: str | None = None,
+    response: str | None = None,
+) -> list[pd.DataFrame]:
+    """One frame per cross-validation fold, built from the training rows only.
+
+    Fold assignment (``method``, see ``FOLD_METHODS``):
+
+    - ``random``: each row goes to a seeded random fold.
+    - ``group``: all rows sharing a value of ``column`` (for example a policy number) go to the same fold. The groups
+      are shuffled with the seed and dealt out in turn. Missing values form their own group.
+    - ``stratified``: the rows are sorted into strata by the response (its own values when there are 10 or fewer,
+      otherwise 10 quantile bands), and each stratum is dealt across the folds, so every fold has about the same mix.
+    - ``time``: ``column`` (a date or number) is split into ``folds`` contiguous blocks, so each fold is a period of
+      time. Each fold is validated on its own period, trained on the rest.
+    - ``column``: each distinct value of ``column`` is one fold, so ``folds`` is ignored and the number of folds is the
+      number of values (at most ``MAX_COLUMN_FOLDS``).
+
+    In frame k, the rows of fold k are marked train_test = 1 (validation) and the rest train_test = 0. The test rows
+    (train_test == 1 in the data) are dropped.
+    """
+    if method not in FOLD_METHODS:
+        raise ValueError(f"the fold assignment must be one of {', '.join(FOLD_METHODS)}")
+    train = d[d["train_test"].astype(float) == 0].reset_index(drop=True)
+    n = len(train)
+    if method in COLUMN_FOLD_METHODS and (column is None or column not in train.columns):
+        raise ValueError(f"there is no column named {column} for the {FOLD_METHODS[method].lower()} folds")
+    rng = np.random.default_rng(seed)
+
+    if method == "column":
+        codes, labels = pd.factorize(train[column], sort=True, use_na_sentinel=False)
+        if len(labels) < 2:
+            raise ValueError(f"the fold column {column} needs at least 2 different values")
+        if len(labels) > MAX_COLUMN_FOLDS:
+            raise ValueError(
+                f"the fold column {column} has {len(labels)} values; use one with at most {MAX_COLUMN_FOLDS}"
+            )
+        assignment = codes
+        folds = len(labels)
+    else:
+        if folds < 2:
+            raise ValueError("cross-validation needs at least 2 folds")
+        if n < folds:
+            raise ValueError(f"{folds} folds need at least {folds} training rows (there are {n})")
+        if method == "random":
+            assignment = rng.integers(0, folds, n)
+        elif method == "group":
+            codes, groups = pd.factorize(train[column], use_na_sentinel=False)
+            if len(groups) < folds:
+                raise ValueError(f"grouping by {column} gives {len(groups)} groups, fewer than the {folds} folds")
+            group_fold = np.empty(len(groups), dtype=int)
+            group_fold[rng.permutation(len(groups))] = np.arange(len(groups)) % folds
+            assignment = group_fold[codes]
+        elif method == "stratified":
+            if response is None or response not in train.columns:
+                raise ValueError("stratified folds need the response column")
+            y = pd.to_numeric(train[response], errors="coerce")
+            strata = y if y.nunique(dropna=True) <= 10 else pd.qcut(y, q=10, duplicates="drop")
+            codes, _ = pd.factorize(strata, use_na_sentinel=False)
+            assignment = np.empty(n, dtype=int)
+            offset = 0  # carried across strata so the folds stay balanced overall
+            for stratum in np.unique(codes):
+                rows = rng.permutation(np.flatnonzero(codes == stratum))
+                assignment[rows] = (offset + np.arange(len(rows))) % folds
+                offset += len(rows)
+        else:  # time: contiguous blocks of rows in order of the time column
+            ranks = train[column].rank(method="first", na_option="bottom").to_numpy()  # 1..n
+            assignment = ((ranks - 1) * folds // n).astype(int)
+
+    splits = []
+    for k in range(folds):
+        held_out = assignment == k
+        if not held_out.any() or held_out.all():
+            raise ValueError("the folds leave no rows to train or validate on")
+        out = train.copy()
+        out["train_test"] = held_out.astype(int)
+        splits.append(out)
+    return splits
 
 
 def _params_from_trial(trial: optuna.Trial, space: dict) -> dict:
@@ -262,6 +361,10 @@ def tune_gbm(
     *,
     n_trials: int = 30,
     seed: int = 1,
+    split: str = "cv",
+    folds: int = 5,
+    fold_by: str = "random",
+    fold_column: str | None = None,
     holdout: float = 0.2,
     method: str = "tpe",
     ranges: dict | None = None,
@@ -280,8 +383,10 @@ def tune_gbm(
     try:
         return _tune_gbm(
             d, response, weight, features, baseline_params,
-            n_trials=n_trials, seed=seed, holdout=holdout, method=method, ranges=ranges, timeout=timeout,
-            save_dir=save_dir, on_trial=on_trial, stop=stop, **build_kwargs,
+            n_trials=n_trials, seed=seed, split=split, folds=folds, fold_by=fold_by, fold_column=fold_column,
+            holdout=holdout,
+            method=method, ranges=ranges, timeout=timeout, save_dir=save_dir, on_trial=on_trial, stop=stop,
+            **build_kwargs,
         )
     finally:
         done.set()
@@ -298,6 +403,10 @@ def _tune_gbm(
     *,
     n_trials: int,
     seed: int,
+    split: str,
+    folds: int,
+    fold_by: str,
+    fold_column: str | None,
     holdout: float,
     method: str,
     ranges: dict | None,
@@ -311,20 +420,28 @@ def _tune_gbm(
 
     ``ranges`` narrows or widens the search (see ``resolve_space``). ``n_trials`` is the most trials to run and
     ``timeout`` (seconds, None or 0 for no limit) stops the search early; a trial already running is allowed to
-    finish. ``baseline_params`` are the starting settings and are always the first trial. ``build_kwargs`` go to
-    ``build_gbm`` unchanged. ``on_trial`` is called with the number of trials run so far. The best settings found are
-    saved as JSON in ``save_dir`` whether the run finishes, times out or fails (``save_dir=None`` skips saving).
+    finish. ``baseline_params`` are the starting settings and are always the first trial. ``split`` picks how a trial
+    is scored: ``"cv"`` builds one GBM per fold (``folds`` folds, assigned by ``fold_by``, see ``cv_splits``) and
+    scores the mean fold loss; ``"holdout"`` uses one validation share (``holdout``) of the training rows. ``build_kwargs``
+    go to ``build_gbm`` unchanged. ``on_trial`` is called with the number of trials run so far. The best settings found
+    are saved as JSON in ``save_dir`` whether the run finishes, times out or fails (``save_dir=None`` skips saving).
     """
     if method not in METHODS:
         raise ValueError(f"the search method must be one of {', '.join(METHODS)}")
+    if split not in SPLITS:
+        raise ValueError(f"the validation method must be one of {', '.join(SPLITS)}")
     if n_trials < 1:
         raise ValueError("the number of trials must be at least 1")
     if timeout is not None and timeout <= 0:
         timeout = None
     space = resolve_space(ranges)
-    data = validation_split(d, seed, holdout)
-    validation_rows = int(data["train_test"].sum())
-    training_rows = int(len(data) - validation_rows)
+    if split == "cv":
+        splits = cv_splits(d, seed, folds, method=fold_by, column=fold_column, response=response)
+    else:
+        splits = [validation_split(d, seed, holdout)]
+    # rows per fold, averaged over the folds (with one split this is the single validation share)
+    validation_rows = round(float(np.mean([int(s["train_test"].sum()) for s in splits])))
+    training_rows = round(float(np.mean([int(len(s) - s["train_test"].sum()) for s in splits])))
     if validation_rows == 0 or training_rows == 0:
         raise ValueError("the validation share leaves no rows to train or validate on")
 
@@ -334,8 +451,11 @@ def _tune_gbm(
     def evaluate(params: dict):
         settings = {**baseline_params, **params}
         try:
-            model = build_gbm(data, response, weight, features, settings, shap_sample="No", **build_kwargs)
-            return _validation_loss(model)
+            losses = []
+            for split in splits:
+                model = build_gbm(split, response, weight, features, settings, shap_sample="No", **build_kwargs)
+                losses.append(_validation_loss(model))
+            return float(np.mean(losses))
         except (ValueError, RuntimeError, MemoryError) as error:
             errors.append(str(error) or type(error).__name__)
             raise
@@ -423,7 +543,11 @@ def _tune_gbm(
         "timeout_seconds": timeout,
         "elapsed_seconds": round(elapsed, 1),
         "seed": seed,
-        "validation_share": holdout,
+        "split": split,
+        "folds": len(splits) if split == "cv" else None,
+        "fold_by": fold_by if split == "cv" else None,
+        "fold_column": fold_column if split == "cv" and fold_by in COLUMN_FOLD_METHODS else None,
+        "validation_share": holdout if split == "holdout" else None,
         "validation_rows": validation_rows,
         "training_rows": training_rows,
         "search_ranges": {name: spec[1] if spec[0] == "choice" else [spec[1], spec[2]] for name, spec in space.items()},

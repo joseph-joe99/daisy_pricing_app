@@ -18,9 +18,13 @@
   GBM parameters table shows the same messages. Monotonicity and interaction groups come from the feature
   specification.
 - The GBMs tab's **Tuning** tab searches max depth, the learning rate, leaves, min data in leaf, row and column sampling, and
-  L1/L2 (leaves are capped at 2^depth when a depth is set) with Bayesian optimisation (Optuna, TPE). It uses the training rows only: a seeded share is held out for
-  validation (default 20%), and the test rows are not used. Each trial is a full GBM build with early stopping, and
-  the settings on the tab at the start are the first trial. The best settings replace the tab's settings, and
+  L1/L2 (leaves are capped at 2^depth when a depth is set) with Bayesian optimisation (Optuna, TPE). It uses the training rows only. **Validation** chooses how a trial is scored: **Cross-validation** (default) splits the training rows into **CV folds** (default 5) and builds one GBM per fold, each with early stopping on its own fold, scoring the mean validation loss over the folds; **Single split** holds out one **Validation share** (default 20%) instead. **Fold assignment** is chosen from a dropdown:
+  - **Random** (seeded): each row goes to a random fold.
+  - **Keep groups together**: every row sharing a value in the **Column** (for example a policy number) goes to the same fold.
+  - **Stratified by response**: rows are spread so each fold has about the same mix of response values (useful for rare claims). Continuous responses are split into 10 bands first.
+  - **Blocks by time**: the **Column** (a date or number) is cut into contiguous blocks, so each fold is a period of time. This is not forward-chaining: each block is validated with the other periods used for training.
+  - **From a fold column**: each distinct value of the **Column** is one fold (at most 20). The Folds setting is ignored.
+  The test rows are never used. Each trial is a full GBM build with early stopping, and the settings on the tab at the start are the first trial. A trial's score is the mean validation loss across its folds, each taken at that fold's best iteration. The trial with the lowest score wins, and its settings replace the tab's settings. Early stopping in each fold uses that fold's held-out rows, and the lowest of many scores is picked, so the winning score is a little optimistic.
   **Restore previous settings** brings the old ones back. The search method is Bayesian (TPE) or random. **Search
   ranges** sets the low and high end of each setting, and the depths to try. **Timeout** stops the search after this many
   seconds (a trial already running finishes first). Whether it finishes, times out or fails, the best settings found are
