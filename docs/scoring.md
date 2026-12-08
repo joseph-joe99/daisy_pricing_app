@@ -11,7 +11,7 @@ The **Scoring** tab scores a cleaned CSV of unseen data and measures the predict
    - **GBM:** a `model.pkl`, or the Model bundle (.zip) that contains it. The model's own offset and weight convention
      is applied to the new data. `model.pkl` is the complete model.
    - **GLM:** a ratebook (`.xlsx`). Predictions are the base prediction times the relativity of each feature's level
-     (see [models](models.md)).
+     and, for GLM interactions, the interaction factor (see [models](models.md)).
 3. **KPI & Model Objective:** choose the response and weight columns. Pick *None* to skip metrics. For a ratebook,
    pick its objective and Tweedie variance power, which PoDE uses.
 

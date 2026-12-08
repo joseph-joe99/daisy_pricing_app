@@ -40,6 +40,7 @@ __MACOSX/
 *.zip
 model.txt
 daisy_gbm_bundle*/
+tuning_results*/
 *_report.html
 
 # Logs

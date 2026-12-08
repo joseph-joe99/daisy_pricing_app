@@ -30,8 +30,8 @@ app = make_app(
 )
 
 if __name__ == "__main__":
-    # hosts on the IP address of whoever runs this script (found automatically, printed to share) and on localhost;
-    # pass host="127.0.0.1" to keep the app to this computer only.
+    # serves on this computer's network IP address only (found automatically and printed, so others can open it);
+    # pass host="127.0.0.1" to keep the app to this computer, or host="0.0.0.0" for every address and localhost.
     # For HTTPS on the same port, set CERT_FILE and KEY_FILE to a certificate and its private key.
     CERT_FILE = None  # e.g. "certs/daisy.crt"
     KEY_FILE = None  # e.g. "certs/daisy.key"

@@ -5,6 +5,9 @@ Use your data:  from daisy.app import make_app; app = make_app(my_dataframe, sta
 """
 from __future__ import annotations
 import asyncio
+import threading
+import time
+import uuid
 import os
 import re
 import subprocess
@@ -20,6 +23,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from shiny import App, reactive, render, req, ui
+from shiny.session import get_current_session
 from shiny.types import SilentCancelOutputException, SilentException
 from shinywidgets import output_widget, render_widget
 
@@ -29,10 +33,14 @@ from .banding import banding_guesser, bin_count, resolve_treatment, treatment_te
 from .data import DATA_DIR, demo_spec_paths, numerical_cols
 from .filters import apply_filter, filter_text
 from .gbm import (
+    gamma_rows_without_positive_response,
+    INTERACTION_MAX_ROWS,
     LGBM_OBJECTIVES,
     NonPositiveResponseError,
     build_gbm,
     parameter_help,
+    shap_interaction_matrix,
+    top_interactions,
     compare_gbm_metrics,
     gbm_performance_metrics,
     DEVIANCE_OBJECTIVES,
@@ -46,12 +54,24 @@ from .gbm import (
     prediction_performance_metrics,
     score_gbm,
 )
-from .glm import GLM_OBJECTIVES, build_glm
+from .glm import GLM_OBJECTIVES, build_glm, formula_from_import, formula_to_text
+from .filedialog import pick_file
+from .glm_builder import builder_ui, feature_chips
+from .tuning import (
+    COLUMN_FOLD_METHODS,
+    FOLD_METHODS,
+    SEARCH_SPACE,
+    read_best_parameters,
+    request_stop,
+    trials_figure,
+    tune_gbm,
+)
 from .ratebook import check_ratebook_link, tabulate_model, write_ratebook_excel
 from .scoring import (
     iter_csv_chunks,
     model_objective,
     read_gbm_pickle,
+    ratebook_weight_basis,
     read_ratebook,
     score_metrics,
     score_ratebook,
@@ -59,6 +79,8 @@ from .scoring import (
 )
 from .specs import (
     REQUIRED,
+    ensure_overlays_valid,
+    overlays_valid_features,
     feature_monotonicity,
     set_feature_monotonicity,
     feature_label,
@@ -75,7 +97,11 @@ from .specs import (
 from .summary import add_total_row, column_summary, one_way_summary
 from .overlay import (
     Overlay,
-    RULE as OVERLAY_RULE,
+    INTERVAL_PERCENTS,
+    check_interval_percents,
+    interval_rule,
+    interval_tags,
+    range_label,
     apply_overlay,
     band_label,
     band_starts,
@@ -91,6 +117,86 @@ from .overlay import (
 from .weights import WEIGHT_BASES, WEIGHT_BASIS_HELP, to_total_scale
 
 SPECIAL_COLS = {"train_test"}
+
+
+# GBM settings the Tuning tab changes, and the GBMs tab input each one is set through
+TUNED_GBM_INPUTS = {
+    "max_depth": "gbm_depth",
+    "learning_rate": "gbm_lr",
+    "num_leaves": "gbm_leaves",
+    "min_data_in_leaf": "gbm_min_data",
+    "bagging_fraction": "gbm_row_sample",
+    "feature_fraction": "gbm_col_sample",
+    "lambda_l1": "gbm_l1",
+    "lambda_l2": "gbm_l2",
+}
+TUNED_INT_SETTINGS = {"max_depth", "num_leaves", "min_data_in_leaf"}
+METHOD_LABELS = {"tpe": "Bayesian (TPE)", "random": "Random search"}
+TUNING_LABELS = {
+    "max_depth": "Max depth",
+    "learning_rate": "Learning rate",
+    "num_leaves": "Num leaves",
+    "min_data_in_leaf": "Min data in leaf",
+    "bagging_fraction": "Row sample rate",
+    "feature_fraction": "Column sample rate",
+    "lambda_l1": "lambda_l1",
+    "lambda_l2": "lambda_l2",
+}
+
+
+def _tuning_range_ui():
+    """The search ranges as one aligned grid: a label column, then the low and high inputs (and, for depth, the
+    no-limit choice). The defaults come from the search space."""
+    header = [ui.tags.span("", class_="tune-range-head")]
+    header += [ui.tags.span(text, class_="tune-range-head") for text in ("Low", "High", "")]
+    cells = list(header)
+    for name, (kind, low, high, _log) in SEARCH_SPACE.items():
+        cells.append(ui.tags.span(TUNING_LABELS[name], class_="tune-range-label"))
+        if kind == "choice":
+            depths = [d for d in low if d >= 1]
+            cells.append(
+                ui.input_numeric(f"gbm_range_{name}_low", None, min(depths), min=1, max=50, width="100%")
+            )
+            cells.append(
+                ui.input_numeric(f"gbm_range_{name}_high", None, max(depths), min=1, max=50, width="100%")
+            )
+            cells.append(ui.input_checkbox(f"gbm_range_{name}_unlimited", "No limit (-1)", -1 in low))
+        else:
+            step = 1 if kind == "int" else 0.01
+            cells.append(ui.input_numeric(f"gbm_range_{name}_low", None, low, step=step, width="100%"))
+            cells.append(ui.input_numeric(f"gbm_range_{name}_high", None, high, step=step, width="100%"))
+            cells.append(ui.tags.span(""))
+    style = ui.tags.style(
+        ".tune-range-grid { display: grid; grid-template-columns: 9.5rem 6rem 6rem 9rem; column-gap: .5rem;"
+        " row-gap: 0; align-items: center; }"
+        ".tune-range-grid .form-group, .tune-range-grid .shiny-input-container { margin-bottom: 0; }"
+        ".tune-range-grid .checkbox, .tune-range-grid .form-check { margin: 0; }"
+        ".tune-range-grid input[type=number] { height: 2rem; padding: .15rem .4rem; }"
+        ".tune-range-label { font-weight: 600; font-size: .9rem; }"
+        ".tune-range-head { font-size: .75rem; color: #6c757d; text-transform: uppercase; }"
+    )
+    return [style, ui.div(ui.div(*cells, class_="tune-range-grid"), style="overflow-x: auto;")]
+
+
+def _tuning_ranges_from_inputs(input) -> dict:
+    """The search ranges the user set on the Tuning tab, in the form ``tune_gbm`` takes."""
+    ranges = {}
+    for name, (kind, _low, _high, _log) in SEARCH_SPACE.items():
+        if kind == "choice":
+            lo, hi = int(input[f"gbm_range_{name}_low"]()), int(input[f"gbm_range_{name}_high"]())
+            depths = [d for d in range(lo, hi + 1) if d >= 1]
+            if input[f"gbm_range_{name}_unlimited"]():
+                depths = [-1] + depths
+            ranges[name] = depths
+        else:
+            ranges[name] = (float(input[f"gbm_range_{name}_low"]()), float(input[f"gbm_range_{name}_high"]()))
+    return ranges
+
+
+def _grid_height(reserved_px: int, minimum_px: int = 240) -> str:
+    """CSS height for a data grid that fills the window: the window height less ``reserved_px`` for the page above and
+    below the table, and never shorter than ``minimum_px``. The browser re-applies it when the window is resized."""
+    return f"max({minimum_px}px, calc(100vh - {reserved_px}px))"
 
 
 def _show(
@@ -131,6 +237,8 @@ def _validate_editor_spec(
     missing = [column for column in REQUIRED[spec_type] if column not in frame.columns]
     if missing:
         raise ValueError(f"{spec_type} specification is missing required columns: {', '.join(missing)}")
+    if spec_type == "feature":
+        frame = ensure_overlays_valid(frame)
     if spec_type in {"feature", "kpi"} and frame.empty:
         raise ValueError(f"{spec_type} specification must contain at least one row")
     if spec_type == "feature":
@@ -206,6 +314,19 @@ def export_filename(
     return name + extension
 
 
+_CONTROL_ROW_CSS = (
+    ".daisy-chart-controls { display: flex; flex-wrap: wrap; align-items: flex-start; gap: .75rem; }"
+    " .daisy-chart-controls > * { flex: 0 0 9.5rem; width: 9.5rem; min-width: 0; }"
+    " .daisy-chart-controls .shiny-input-container, .daisy-chart-controls .form-group { flex: 0 0 9.5rem; width: 9.5rem; margin-bottom: 0; }"
+)
+
+
+_STEP_BUTTONS_CSS = (
+    ".daisy-chart-steps { display: flex; gap: .5rem; margin-top: .25rem; }"
+    " .daisy-chart-steps > .btn { flex: 0 0 4.5rem; }"
+)
+
+
 def _feature_step(select_id: str):
     """Prev and Next buttons that step through a feature drop-down (in the order it lists its features)."""
     script = (
@@ -215,23 +336,23 @@ def _feature_step(select_id: str):
         "else{s.dispatchEvent(new Event('change',{bubbles:true}));}}"
     )
     return ui.div(
+        ui.tags.style(_STEP_BUTTONS_CSS),
         ui.tags.button(
             "\u2039 Prev",
             type="button",
-            class_="btn btn-default btn-sm text-nowrap px-2",
+            class_="btn btn-default btn-sm text-nowrap",
             onclick=f"daisyStepSelect('{select_id}',-1)",
             title="Previous feature",
         ),
         ui.tags.button(
             "Next \u203a",
             type="button",
-            class_="btn btn-default btn-sm text-nowrap px-2",
+            class_="btn btn-default btn-sm text-nowrap",
             onclick=f"daisyStepSelect('{select_id}',1)",
             title="Next feature",
         ),
         ui.tags.script(script),
-        class_="d-flex gap-2",
-        style="margin-top: -0.5rem;",
+        class_="daisy-chart-steps",
     )
 
 
@@ -309,7 +430,12 @@ def _ranked_features(
     cached = _RANKING.get(id(model))
     if cached is None or cached[0] is not model:
         try:
-            order = report.importance_frame(data, model, family)["Feature"].astype(str).tolist()
+            if family == "glm":  # by feature: each feature's terms summed (the importance table lists terms)
+                contributions = model.feature_contributions(data.iloc[model.pred_rows])
+                mean_abs = contributions.abs().mean().sort_values(ascending=False)
+                order = [c.replace("glm_LP_", "") for c in mean_abs.index]
+            else:
+                order = report.importance_frame(data, model, family)["Feature"].astype(str).tolist()
         except Exception:
             order = []
         cached = (model, order)
@@ -457,19 +583,25 @@ def _positive_response_modal(
     total: int,
     model_kind: str,
     button_id: str,
+    action: str = "Build",
 ):
-    """The dialog offered when a gamma model has rows with a zero, negative or missing response or weight: build on the rest."""
+    """The dialog offered when a gamma model has rows with a zero, negative or missing response or weight: build (or
+    tune) on the rest."""
     return ui.modal(
         f"{count:,} of {total:,} row(s) have a zero, negative or missing response or weight, which the Gamma objective "
-        f"cannot fit. Build this {model_kind} without those rows? Your data is not changed: they are only left out of "
+        f"cannot fit. {action} this {model_kind} without those rows? Your data is not changed: they are only left out of "
         "this model's training, test and metrics.",
         title="Gamma needs a response above 0",
         footer=ui.div(
             ui.modal_button("Cancel"),
-            ui.input_action_button(button_id, "Build on response > 0", class_="btn-primary"),
+            ui.input_action_button(button_id, f"{action} on response > 0", class_="btn-primary"),
         ),
         easy_close=True,
     )
+
+
+# Shading of the overlay ranges, widest first to match the drawing order: the narrowest range is the darkest
+_RANGE_SHADING = ("rgba(148,103,189,0.16)", "rgba(255,127,14,0.24)", "rgba(44,160,44,0.34)")
 
 
 def _notify_error(
@@ -505,6 +637,27 @@ def metrics_comparison_table(
     return ui.tags.div(
         ui.tags.table(head, ui.tags.tbody(*body_rows), class_="daisy-metrics-table"), style="overflow-x: auto;"
     )
+
+
+def gbm_bundle_problem(model, data: pd.DataFrame, response: str, weight: str) -> str | None:
+    """Why a loaded GBM cannot be shown with the current data and settings, or None when it can.
+
+    The views (metrics, plots, tables) recompute from the data, so the model must have been built on the same rows,
+    features, response and weight.
+    """
+    if not hasattr(model, "booster") or not hasattr(model, "features"):
+        return "This file is not a Daisy GBM model."
+    missing = [f for f in model.features if f not in data.columns]
+    if missing:
+        return "The loaded data is missing model features: " + ", ".join(missing) + "."
+    rows = None if getattr(model, "pred_rows", None) is None else len(model.pred_rows)
+    if rows is not None and rows != len(data):
+        return f"The model was built on {rows:,} rows and the loaded data has {len(data):,}. Load the same data first."
+    if model.response != response:
+        return f"The model's response is {model.response}, but the app's response is {response}. Choose it first."
+    if model.weight != weight:
+        return f"The model's weight is {model.weight}, but the app's weight is {weight}. Choose it first."
+    return None
 
 
 def make_app(
@@ -670,34 +823,36 @@ def make_app(
             ui.nav_panel(
                 "1-way line and bar",
                 ui.output_ui("chart_model_selector"),
-                ui.output_ui("x_monotone_label"),  # the feature's monotonicity, just above Banding
                 # Enter in the Banding / Min / Max / Bins boxes moves focus out, which applies the value
                 ui.tags.script(
                     "(function(){var ids={x_banding:1,x_min:1,x_max:1,x_bins:1};"
                     "document.addEventListener('keydown',function(e){if(e.key!=='Enter'||!ids[e.target.id]){return;}"
                     "e.target.blur();e.target.focus();});})();"
                 ),
-                ui.layout_columns(
+                ui.div(
+                    ui.tags.style(
+                        _CONTROL_ROW_CSS,
+                    ),
                     ui.div(
+                        ui.tags.style(_STEP_BUTTONS_CSS),
                         ui.input_select("x_feature", "Feature", choices=all_cols, selected=x_default),
                         # Prev / Next step through the features in the order of the drop-down
                         ui.div(
                             ui.tags.button(
                                 "\u2039 Prev",
                                 type="button",
-                                class_="btn btn-default btn-sm text-nowrap px-2",
+                                class_="btn btn-default btn-sm text-nowrap",
                                 onclick="daisyStepFeature(-1)",
                                 title="Previous feature",
                             ),
                             ui.tags.button(
                                 "Next \u203a",
                                 type="button",
-                                class_="btn btn-default btn-sm text-nowrap px-2",
+                                class_="btn btn-default btn-sm text-nowrap",
                                 onclick="daisyStepFeature(1)",
                                 title="Next feature",
                             ),
-                            class_="d-flex gap-2",
-                            style="margin-top: -0.5rem;",
+                            class_="daisy-chart-steps",
                         ),
                         ui.tags.script(
                             "function daisyStepFeature(step){var s=document.getElementById('x_feature');"
@@ -735,7 +890,7 @@ def make_app(
                         ui.input_checkbox("show_bars", "Weight bars", True),
                         ui.input_checkbox("sigma_bars", "Sigma bars", False),
                     ),
-                    col_widths=[2, 1, 1, 1, 1, 1, 2, 2, 1],
+                    class_="daisy-chart-controls",
                 ),
                 ui.div(
                     ui.tooltip(
@@ -765,13 +920,14 @@ def make_app(
             ),
             ui.nav_panel(
                 "SHAP",
-                ui.layout_columns(
+                ui.div(
+                    ui.tags.style(_CONTROL_ROW_CSS),
                     ui.div(ui.input_select("shap_f1", "Feature 1", choices=[]), _feature_step("shap_f1")),
                     ui.input_text("shap_b1", "Banding 1", value="1"),
                     ui.input_select("shap_f2", "Feature 2", choices=["none"]),
                     ui.input_text("shap_b2", "Banding 2", value="1"),
                     ui.input_slider("shap_q", "Ribbon quantile", 0.01, 0.25, 0.05, step=0.01),
-                    col_widths=[3, 2, 3, 2, 2],
+                    class_="daisy-chart-controls",
                 ),
                 ui.card(output_widget("shap_plot", height="460px"), full_screen=True),
                 ui.card(
@@ -782,12 +938,13 @@ def make_app(
             ui.nav_panel(
                 "ALE",
                 ui.output_ui("ale_model_selector"),
-                ui.layout_columns(
+                ui.div(
+                    ui.tags.style(_CONTROL_ROW_CSS),
                     ui.div(ui.input_select("ale_feature", "Feature 1", choices=[]), _feature_step("ale_feature")),
                     ui.input_select("ale_feature2", "Feature 2", choices={"": "None"}),
                     ui.input_numeric("ale_bins", "Bins", 20, min=2, max=50),
                     ui.input_numeric("ale_sample_size", "Maximum rows", 10000, min=2, max=100000),
-                    col_widths=[4, 4, 2, 2],
+                    class_="daisy-chart-controls",
                 ),
                 ui.output_text("ale_status"),
                 ui.card(output_widget("ale_plot", height="460px"), full_screen=True),
@@ -826,78 +983,87 @@ def make_app(
         "GBMs",
         ui.layout_sidebar(
             ui.sidebar(
-                ui.div(
-                    ui.input_checkbox_group(
-                        "gbm_features",
-                        "Features",
-                        choices={
-                            c: c
-                            for c in _gbm_features_from_spec(
-                                feat_df, all_cols, starting_response or "", starting_weight
-                            )
-                        },
-                        selected=default_features(starting_response or ""),
+                ui.accordion(
+                    ui.accordion_panel("Modelling features", 
+                        ui.div(
+                            ui.input_checkbox_group(
+                                "gbm_features",
+                                "Features",
+                                choices={
+                                    c: c
+                                    for c in _gbm_features_from_spec(
+                                        feat_df, all_cols, starting_response or "", starting_weight
+                                    )
+                                },
+                                selected=default_features(starting_response or ""),
+                            ),
+                            style="max-height: 300px; overflow-y: auto;",
+                        ),
+                        ui.tooltip(
+                            ui.input_select(
+                                "gbm_offset", "Offset (expected total column)", ["no offset"] + num_cols
+                            ),
+                            parameter_help("offset (init_score)"),
+                        ),
+                        _weight_basis_select("gbm_weight_basis"),
+                        ui.div(
+                            ui.input_checkbox_group(
+                                "gbm_monotone", "Monotonicity constraints", choices=monotone_choices, selected=monotone_features
+                            ),
+                            ui.output_ui("gbm_monotone_note"),
+                            style="max-height: 300px; overflow-y: auto;",
+                        ),
+                        ui.tooltip(
+                            ui.input_selectize(
+                                "gbm_groups",
+                                "Interaction groups (blank = all may interact)",
+                                choices=interaction_groups,
+                                multiple=True,
+                            ),
+                            parameter_help("interaction_groups"),
+                        ),
                     ),
-                    style="max-height: 300px; overflow-y: auto;",
-                ),
-                ui.tooltip(
-                    ui.input_select("gbm_objective", "Objective", list(LGBM_OBJECTIVES), selected="gamma"),
-                    parameter_help("objective"),
-                ),
-                ui.tooltip(
-                    ui.input_numeric("gbm_tweedie_p", "Tweedie variance power", 1.5, min=1.01, max=1.99, step=0.05),
-                    parameter_help("tweedie_variance_power"),
-                ),
-                ui.tooltip(ui.input_numeric("gbm_rounds", "Max trees", 1000, min=1), parameter_help("num_iterations")),
-                ui.tooltip(
-                    ui.input_numeric("gbm_early", "Early stopping rounds", 50, min=0),
-                    parameter_help("early_stopping_round"),
-                ),
-                ui.tooltip(
-                    ui.input_numeric("gbm_lr", "Learning rate", 0.05, min=0.001, step=0.01),
-                    parameter_help("learning_rate"),
-                ),
-                ui.tooltip(ui.input_numeric("gbm_leaves", "Num leaves", 5, min=2), parameter_help("num_leaves")),
-                ui.tooltip(ui.input_numeric("gbm_depth", "Max depth (-1 = none)", -1), parameter_help("max_depth")),
-                ui.tooltip(
-                    ui.input_numeric("gbm_min_data", "Min data in leaf", 100, min=1), parameter_help("min_data_in_leaf")
-                ),
-                ui.tooltip(
-                    ui.input_numeric("gbm_row_sample", "Row sample rate", 0.75, min=0.1, max=1, step=0.05),
-                    parameter_help("bagging_fraction"),
-                ),
-                ui.tooltip(
-                    ui.input_numeric("gbm_col_sample", "Column sample rate", 1.0, min=0.1, max=1, step=0.05),
-                    parameter_help("feature_fraction"),
-                ),
-                ui.tooltip(ui.input_numeric("gbm_l1", "lambda_l1", 0.0, min=0), parameter_help("lambda_l1")),
-                ui.tooltip(ui.input_numeric("gbm_l2", "lambda_l2", 0.0, min=0), parameter_help("lambda_l2")),
-                ui.tooltip(
-                    ui.input_select(
-                        "gbm_offset", "Offset (expected total column)", ["no offset"] + num_cols
+                    ui.accordion_panel("Model parameters", 
+                        ui.tooltip(
+                            ui.input_select("gbm_objective", "Objective", list(LGBM_OBJECTIVES), selected="gamma"),
+                            parameter_help("objective"),
+                        ),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_tweedie_p", "Tweedie variance power", 1.5, min=1.01, max=1.99, step=0.05),
+                            parameter_help("tweedie_variance_power"),
+                        ),
+                        ui.tooltip(ui.input_numeric("gbm_rounds", "Max trees", 4000, min=1), parameter_help("num_iterations")),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_early", "Early stopping rounds", 50, min=0),
+                            parameter_help("early_stopping_round"),
+                        ),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_lr", "Learning rate", 0.05, min=0.001, step=0.01),
+                            parameter_help("learning_rate"),
+                        ),
+                        ui.tooltip(ui.input_numeric("gbm_leaves", "Num leaves", 5, min=2), parameter_help("num_leaves")),
+                        ui.tooltip(ui.input_numeric("gbm_depth", "Max depth (-1 = none)", 4), parameter_help("max_depth")),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_min_data", "Min data in leaf", 100, min=1), parameter_help("min_data_in_leaf")
+                        ),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_row_sample", "Row sample rate", 0.75, min=0.1, max=1, step=0.05),
+                            parameter_help("bagging_fraction"),
+                        ),
+                        ui.tooltip(
+                            ui.input_numeric("gbm_col_sample", "Column sample rate", 1.0, min=0.1, max=1, step=0.05),
+                            parameter_help("feature_fraction"),
+                        ),
+                        ui.tooltip(ui.input_numeric("gbm_l1", "lambda_l1", 0.0, min=0), parameter_help("lambda_l1")),
+                        ui.tooltip(ui.input_numeric("gbm_l2", "lambda_l2", 0.0, min=0), parameter_help("lambda_l2")),
+                        ui.tooltip(
+                            ui.input_select("gbm_shap", "SHAP values", {"10k": "10k sample", "All": "All rows", "No": "None"}),
+                            parameter_help("shap_sample"),
+                        ),
                     ),
-                    parameter_help("offset (init_score)"),
-                ),
-                _weight_basis_select("gbm_weight_basis"),
-                ui.div(
-                    ui.input_checkbox_group(
-                        "gbm_monotone", "Monotonicity constraints", choices=monotone_choices, selected=monotone_features
-                    ),
-                    ui.output_ui("gbm_monotone_note"),
-                    style="max-height: 300px; overflow-y: auto;",
-                ),
-                ui.tooltip(
-                    ui.input_selectize(
-                        "gbm_groups",
-                        "Interaction groups (blank = all may interact)",
-                        choices=interaction_groups,
-                        multiple=True,
-                    ),
-                    parameter_help("interaction_groups"),
-                ),
-                ui.tooltip(
-                    ui.input_select("gbm_shap", "SHAP values", {"10k": "10k sample", "All": "All rows", "No": "None"}),
-                    parameter_help("shap_sample"),
+                    id="gbm_sidebar_panels",
+                    open=True,
+                    multiple=True,
                 ),
                 width=300,
             ),
@@ -914,6 +1080,116 @@ def make_app(
                 class_="daisy-model-controls",
             ),
             ui.navset_card_tab(
+                ui.nav_panel(
+                    "Tuning",
+                    ui.tags.style(
+                        ".tune-controls { overflow-x: auto; }"
+                        ".tune-controls-grid { display: grid; grid-template-columns: repeat(4, minmax(7rem, 1fr));"
+                        " column-gap: .75rem; align-items: end; min-width: 34rem; }"
+                        ".tune-controls-grid .form-group, .tune-controls-grid .shiny-input-container"
+                        " { margin-bottom: 0; }"
+                        ".tune-actions { display: flex; align-items: center; justify-content: space-between;"
+                        " gap: .75rem; margin: .25rem 0 .75rem 0; flex-wrap: wrap; min-width: 34rem; }"
+                        ".tune-actions .shiny-input-container { margin-bottom: 0; }"
+                        ".tune-section { padding: .5rem 0 .75rem 0; border-top: 1px solid #dee2e6; }"
+                        ".tune-section:first-child { border-top: 0; padding-top: 0; }"
+                        ".tune-section-title { font-weight: 600; margin-bottom: .35rem; }"
+                    ),
+                    ui.div(
+                        # 1. How each trial is validated. Only the options for the chosen method show.
+                        ui.div(
+                            ui.tags.div("1. Validation", class_="tune-section-title"),
+                            ui.input_radio_buttons(
+                                "gbm_tune_split",
+                                "Method",
+                                {"cv": "Cross-validation", "holdout": "Single validation split"},
+                                selected="cv",
+                                inline=True,
+                            ),
+                            ui.panel_conditional(
+                                "input.gbm_tune_split === 'cv'",
+                                ui.div(
+                                    ui.div(
+                                        ui.panel_conditional(
+                                            "input.gbm_tune_fold_by !== 'column'",
+                                            ui.input_numeric("gbm_tune_folds", "Folds", 5, min=2, max=20),
+                                        ),
+                                        ui.input_select(
+                                            "gbm_tune_fold_by", "Fold assignment", FOLD_METHODS, selected="random"
+                                        ),
+                                        ui.panel_conditional(
+                                            "['group', 'time', 'column'].includes(input.gbm_tune_fold_by)",
+                                            ui.input_select("gbm_tune_fold_column", "Column", choices=all_cols),
+                                        ),
+                                        class_="tune-controls-grid",
+                                    ),
+                                    ui.p(
+                                        "Each trial is scored by the mean validation loss over the folds.",
+                                        class_="text-muted small mb-0",
+                                    ),
+                                ),
+                            ),
+                            ui.panel_conditional(
+                                "input.gbm_tune_split === 'holdout'",
+                                ui.div(
+                                    ui.input_numeric(
+                                        "gbm_tune_holdout", "Validation share", 0.2, min=0.05, max=0.5, step=0.05
+                                    ),
+                                    class_="tune-controls-grid",
+                                ),
+                            ),
+                            class_="tune-section",
+                        ),
+                        # 2. How the search runs.
+                        ui.div(
+                            ui.tags.div("2. Search", class_="tune-section-title"),
+                            ui.div(
+                                ui.input_numeric("gbm_tune_trials", "Trials", 30, min=2, max=500),
+                                ui.input_numeric("gbm_tune_seed", "Seed", 1, min=0),
+                                ui.tooltip(
+                                    ui.input_numeric("gbm_tune_timeout", "Timeout (s)", 0, min=0, step=30),
+                                    "Stop the search after this many seconds. 0 means no limit.",
+                                ),
+                                class_="tune-controls-grid",
+                            ),
+                            ui.input_radio_buttons(
+                                "gbm_tune_method",
+                                "Method",
+                                {"tpe": "Bayesian (TPE)", "random": "Random"},
+                                selected="tpe",
+                                inline=True,
+                            ),
+                            ui.accordion(
+                                ui.accordion_panel("Search ranges", *_tuning_range_ui()),
+                                id="gbm_tune_ranges",
+                                open=False,
+                            ),
+                            class_="tune-section",
+                        ),
+                        # 3. Run, stop, and apply the results.
+                        ui.div(
+                            ui.tags.div("3. Run", class_="tune-section-title"),
+                            ui.div(
+                                ui.input_action_button("gbm_tune_run", "Run tuning", class_="btn-primary"),
+                                ui.input_action_button("gbm_tune_stop", "Stop and save", class_="ms-1"),
+                                ui.input_action_button("gbm_tune_restore", "Restore", class_="ms-1"),
+                                ui.input_action_button("gbm_tune_load", "Load best parameters...", class_="ms-1"),
+                                class_="tune-actions",
+                            ),
+                            class_="tune-section",
+                        ),
+                        class_="tune-controls",
+                    ),
+                    ui.output_text("gbm_tune_status"),
+                    output_widget("gbm_tune_plot", height="420px"),
+                    ui.accordion(
+                        ui.accordion_panel("Settings changed", ui.output_data_frame("gbm_tune_best")),
+                        ui.accordion_panel("Trials", ui.output_data_frame("gbm_tune_trials_table")),
+                        id="gbm_tune_tables",
+                        open=False,  # both collapsed, so the headers sit right under the plot
+                        multiple=True,
+                    ),
+                ),
                 ui.nav_panel("Training", output_widget("gbm_eval_plot", height="380px"), ui.output_text("gbm_stats")),
                 ui.nav_panel(
                     "Model Overview",
@@ -994,13 +1270,31 @@ def make_app(
                     ui.output_data_frame("gbm_shap_rel_table"),
                 ),
                 ui.nav_panel(
+                    "Beeswarm",
+                    ui.output_text("gbm_beeswarm_note"),
+                    ui.input_numeric("gbm_bee_top", "Features shown", 15, min=3, max=40),
+                    output_widget("gbm_beeswarm", height="560px"),
+                ),
+                ui.nav_panel(
+                    "Interactions",
+                    ui.output_text("gbm_interaction_note"),
+                    output_widget("gbm_interaction_heatmap", height="460px"),
+                    ui.output_data_frame("gbm_interaction_table"),
+                ),
+                ui.nav_panel(
                     "Ratebook",
                     ui.input_select("gbm_rb_feature", "Feature", choices=[]),
                     output_widget("gbm_rb_plot", height="380px"),
                     ui.output_data_frame("gbm_rb_table"),
                 ),
                 ui.nav_spacer(),
-                ui.nav_control(ui.input_action_button("gbm_build", "Build GBM", class_="btn-primary")),
+                ui.nav_control(
+                    ui.div(
+                        ui.input_action_button("gbm_load_bundle", "Load model bundle..."),
+                        ui.input_action_button("gbm_build", "Build GBM", class_="btn-primary"),
+                        class_="d-flex gap-2 align-items-center",
+                    )
+                ),
             ),
         ),
     )
@@ -1034,8 +1328,24 @@ def make_app(
                 class_="daisy-model-controls",
             ),
             ui.navset_card_tab(
+                ui.nav_panel("Builder", builder_ui()),
                 ui.nav_panel(
                     "Formula",
+                    ui.div(
+                        ui.tags.style(
+                            ".glm-formula-tools { flex-wrap: nowrap !important; }"
+                            ".glm-formula-tools .shiny-input-container { margin-bottom: 0; flex: 1 1 0; min-width: 0; }"
+                            ".glm-formula-tools .btn { white-space: nowrap; }"
+                        ),
+                        ui.input_file(
+                            "glm_formula_file",
+                            "Import (.txt)",
+                            accept=[".txt"],
+                            multiple=False,
+                        ),
+                        ui.download_button("glm_formula_export", "Export (.txt)", class_="mb-1"),
+                        class_="glm-formula-tools d-flex align-items-center gap-3 mb-2",
+                    ),
                     ui.input_text_area(
                         "glm_formula",
                         "GLM formula terms (Patsy/Python RHS: C(make), age * C(make), I(age ** 2), bs(age, df=4) ...)",
@@ -1045,7 +1355,17 @@ def make_app(
                     ),
                 ),
                 ui.nav_panel("Coefficients", ui.output_text("glm_stats"), ui.output_data_frame("glm_coefs")),
-                ui.nav_panel("Feature importance", ui.output_data_frame("glm_imp_table")),
+                ui.nav_panel(
+                    "Feature importance",
+                    ui.input_radio_buttons(
+                        "glm_imp_view",
+                        "Importance by",
+                        {"term": "Term", "feature": "Feature"},
+                        selected="term",
+                        inline=True,
+                    ),
+                    ui.output_data_frame("glm_imp_table"),
+                ),
                 ui.nav_panel(
                     "Lift Chart",
                     ui.input_select(
@@ -1106,14 +1426,22 @@ def make_app(
                 ui.input_text(
                     "overlay_path", "Path to cleaned CSV (In-sample data)", placeholder="/path/to/insample_data.csv"
                 ),
-                ui.input_action_button("overlay_load", "Load data", class_="btn-primary"),
+                ui.div(
+                    ui.input_action_button("overlay_browse", "Browse…"),
+                    ui.input_action_button("overlay_load", "Load data", class_="btn-primary"),
+                    class_="d-flex gap-2 mb-2",
+                ),
                 ui.output_text("overlay_data_status"),
                 ui.input_text(
                     "overlay_test_path",
                     "Path to cleaned CSV (Out-of-sample test data)",
                     placeholder="/path/to/oos_test_data.csv",
                 ),
-                ui.input_action_button("overlay_test_load", "Load test data", class_="btn-primary"),
+                ui.div(
+                    ui.input_action_button("overlay_test_browse", "Browse…"),
+                    ui.input_action_button("overlay_test_load", "Load test data", class_="btn-primary"),
+                    class_="d-flex gap-2 mb-2",
+                ),
                 ui.output_text("overlay_test_status"),
                 ui.hr(),
                 ui.h6("2. Read Model"),
@@ -1131,6 +1459,13 @@ def make_app(
                 ui.h6("3. Model & Bootstrap Samples"),
                 ui.input_select("overlay_model", "Base model", choices=[]),
                 ui.input_numeric("overlay_samples", "Bootstrap samples", 500, min=100, max=2000),
+                ui.p("Ranges for the bootstrap: narrowest, middle and widest (%).", class_="text-muted small mb-1"),
+                ui.layout_columns(
+                    ui.input_numeric("overlay_range_narrow", "Narrowest", INTERVAL_PERCENTS[0], min=50, max=99.9, step=1),
+                    ui.input_numeric("overlay_range_middle", "Middle", INTERVAL_PERCENTS[1], min=50, max=99.9, step=1),
+                    ui.input_numeric("overlay_range_wide", "Widest", INTERVAL_PERCENTS[2], min=50, max=99.9, step=1),
+                    col_widths=[4, 4, 4],
+                ),
                 ui.hr(),
                 ui.h6("4. Parameters"),
                 ui.input_select(
@@ -1218,7 +1553,11 @@ def make_app(
                 ui.input_text(
                     "score_path", "Path to cleaned CSV (unseen data)", placeholder="/path/to/unseen_data.csv"
                 ),
-                ui.input_action_button("score_load", "Load data", class_="btn-primary"),
+                ui.div(
+                    ui.input_action_button("score_browse", "Browse…"),
+                    ui.input_action_button("score_load", "Load data", class_="btn-primary"),
+                    class_="d-flex gap-2 mb-2",
+                ),
                 ui.output_text("score_data_status"),
                 ui.hr(),
                 ui.h6("2. Model"),
@@ -1410,7 +1749,7 @@ def make_app(
         def spec_feature_grid():
             """Editable grid of the feature specification, refreshed when the specifications are applied."""
             spec_version()
-            return render.DataGrid(feat_df, editable=True, height="500px")
+            return render.DataGrid(feat_df, editable=True, height=_grid_height(355))
 
         @render.ui
         def spec_kpi_editor():
@@ -2069,21 +2408,15 @@ def make_app(
             )
         def _chart_settings_for(feature: str, own_banding):
             """(banding, minimum, maximum, bins) for a SHAP feature: the Charts settings when it is the feature chosen
-            in Charts, otherwise its own banding box with no minimum, maximum or bins."""
+            in Charts; otherwise its own banding box with the minimum, maximum and bins from its specification, as the
+            1-way chart uses for a feature not chosen in Charts."""
             if feature and feature == input.x_feature():
                 banding = (input.x_banding() or "").strip()
                 minimum, maximum, bins = _chart_limits()
                 return (banding if numeric_or_none(banding) is not None else "0"), minimum, maximum, bins
-            return (own_banding or "0"), None, None, None
-
-        @render.ui
-        def x_monotone_label():
-            """Monotonicity of the chosen Charts feature."""
-            spec_version()
-            f = input.x_feature()
-            req(f)
-            mono = feature_monotonicity(feat_df, f) or "none"
-            return ui.div(f"Monotonicity: {mono}", class_="text-end text-muted small")
+            applied = feature_treatment_spec(feat_df, feature) or {} if feature else {}
+            minimum, maximum = spec_chart_limits(feat_df, feature) if feature else (None, None)
+            return (own_banding or "0"), minimum, maximum, applied.get("bins")
 
         @render.ui
         def x_spec_note():
@@ -2307,7 +2640,18 @@ def make_app(
                     shap_pairs = list(combinations(shap_features[: two_way_top()], 2))
                     extra_sections.append(
                         lambda mask, m=shap_model, n=shap_note, q=quantile, fs=shap_features, pr=shap_pairs: report.shap_section(
-                            full, m, fs, feat_df, weight(), mask, quantile=q, note=n, pairs=pr
+                            full,
+                            m,
+                            fs,
+                            feat_df,
+                            weight(),
+                            mask,
+                            quantile=q,
+                            note=n,
+                            pairs=pr,
+                            selected_feature=input.x_feature(),
+                            selected_banding=input.x_banding() or "0",
+                            selected_limits=_chart_limits(),
                         )
                     )
 
@@ -2391,9 +2735,15 @@ def make_app(
             f: str,
             current: str,
         ):
-            """Banding guess for a SHAP feature: from its values when numeric, otherwise 0."""
+            """Banding for a SHAP feature: its specification's banding when numeric (0 when it has bins), else a guess
+            from its values; 0 for a non-numeric feature."""
             s = d0[f]
-            return banding_guesser(s) if pd.api.types.is_numeric_dtype(s) else 0
+            if not pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+                return 0
+            if (feature_treatment_spec(feat_df, f) or {}).get("bins"):
+                return 0
+            configured = numeric_or_none(feature_lookup(feat_df, f).get("banding"))
+            return configured if configured else banding_guesser(s)
 
         @reactive.effect
         @reactive.event(input.shap_f1)
@@ -2498,7 +2848,7 @@ def make_app(
             expected = None
             if metric in ("predicted", "ae"):
                 key = input.map_model()
-                if not key or not overlay_models():
+                if not key or key not in overlay_models():
                     ui.notification_show("Build a model first: the predictions come from a GLM or GBM.", type="warning")
                     req(False)
                 family, model = model_by_key(key)
@@ -2521,14 +2871,28 @@ def make_app(
         @render.data_frame
         def data_view():
             """Filterable grid of the first 2,000 rows of the data."""
-            return render.DataGrid(_show(dfull().head(2000)), filters=True, height="650px")
+            return render.DataGrid(_show(dfull().head(2000)), filters=True, height=_grid_height(250))
 
         @render.data_frame
         def col_summary():
             """Summary table of every data column."""
-            return render.DataGrid(_show(column_summary(dfull())), height="650px")
+            return render.DataGrid(_show(column_summary(dfull())), height=_grid_height(250))
 
         # ---------------- GLMs
+        @render.ui
+        def glm_builder_chips():
+            """The features the GLM builder offers: the modelling-valid features of the feature specification (the
+            same list the GBM defaults and the Non-modelled features use), without the response and weight."""
+            features = []
+            for c in _gbm_features_from_spec(feat_df, all_cols, response(), weight()):
+                s = d0[c]
+                if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+                    features.append((c, feature_label(feat_df, c), "numeric"))
+                else:  # a categorical feature: its levels, for the reference and level pickers (first 300 shown)
+                    levels = sorted(pd.unique(s.dropna()), key=str)[:300]
+                    features.append((c, feature_label(feat_df, c), "categorical", levels))
+            return feature_chips(features)
+
         def _fit_glm(
             positive_only: bool,
         ):
@@ -2606,17 +2970,20 @@ def make_app(
 
         @render.data_frame
         def glm_imp_table():
-            """Feature importance of the chosen GLM: the mean absolute linear-predictor contribution, scaled by 100."""
+            """Importance of the chosen GLM: the mean absolute linear-predictor contribution, scaled by 100. By term (the
+            default), each term is its own row, so an interaction is shown separately. By feature, each feature's terms
+            are summed, so an interaction counts towards each feature it uses."""
             m = _current(glm_models, "glm_model")
-            fc = m.feature_contributions(d0.iloc[m.pred_rows])
-            imp = fc.abs().mean().sort_values(ascending=False) * 100
-            return render.DataGrid(
-                _show(
-                    pd.DataFrame(
-                        {"feature": [c.replace("glm_LP_", "") for c in imp.index], "mean |LP| x 100": imp.values}
-                    )
+            if input.glm_imp_view() == "feature":
+                fc = m.feature_contributions(d0.iloc[m.pred_rows])
+                imp = fc.abs().mean().sort_values(ascending=False) * 100
+                frame = pd.DataFrame(
+                    {"feature": [c.replace("glm_LP_", "") for c in imp.index], "mean |LP| x 100": imp.values}
                 )
-            )
+            else:
+                imp = m.term_importance(d0.iloc[m.pred_rows])
+                frame = pd.DataFrame({"term": imp.index, "mean |LP| x 100": imp.values})
+            return render.DataGrid(_show(frame))
 
         @render_widget
         def glm_lift_plot():
@@ -2654,6 +3021,13 @@ def make_app(
         @render.data_frame
         def glm_metrics_table():
             """Performance metrics of the chosen GLM for the current filter."""
+            model = _current(glm_models, "glm_model")
+            metrics = model_performance_metrics(d0, model, rows_mask=filt()["total"])
+            return render.DataGrid(_show(metrics), height="200px")
+
+        @render.data_frame
+        def glm_builder_metrics():
+            """The Builder's metrics: the same performance metrics as the Metrics tab, for the chosen GLM."""
             model = _current(glm_models, "glm_model")
             metrics = model_performance_metrics(d0, model, rows_mask=filt()["total"])
             return render.DataGrid(_show(metrics), height="200px")
@@ -2719,7 +3093,14 @@ def make_app(
             """Ratebook tables, one per feature, for the chosen GLM."""
             spec_version()
             m = _current(glm_models, "glm_model")
-            return tabulate_model(d0, lambda x: m.predict(x), m.features(d0.columns), feat_df, link=m.link)
+            return tabulate_model(
+                d0,
+                lambda x: m.predict(x),
+                m.features(d0.columns),
+                feat_df,
+                link=m.link,
+                pairs=m.interaction_pairs(d0.columns),
+            )
 
         @render_widget
         def glm_rb_plot():
@@ -2753,6 +3134,31 @@ def make_app(
                 )
                 yield Path(path).read_bytes()
 
+        @render.download_button(filename="glm_formula.txt")
+        def glm_formula_export():
+            """Download the GLM formula as text: one term per line."""
+            yield formula_to_text(input.glm_formula() or "")
+
+        @reactive.effect
+        @reactive.event(input.glm_formula_file)
+        def _import_glm_formula():
+            """Load a formula from a text file (one term per line) into the Formula box."""
+            files = input.glm_formula_file()
+            if not files:
+                return
+            try:
+                text = Path(files[0]["datapath"]).read_text(encoding="utf-8-sig")
+                formula = formula_from_import(text)
+            except (ValueError, UnicodeDecodeError) as e:
+                ui.notification_show(f"Could not import the formula: {e}", type="warning")
+                return
+            ui.update_text_area("glm_formula", value=formula)
+            ui.notification_show(
+                "Formula imported into the Formula tab. The Builder does not read imported text, so its "
+                "terms are not changed.",
+                type="message",
+            )
+
         @render.download_button(filename="daisy_glm_predictions.csv")
         def glm_predictions_download():
             """Download the chosen GLM's predictions for every row as CSV."""
@@ -2762,16 +3168,13 @@ def make_app(
             yield prediction_csv
 
         # ---------------- GBMs
-        def _fit_gbm(
+        def _gbm_settings(
             positive_only: bool,
         ):
-            """Build a GBM from the GBMs tab settings and add it to the session. With ``positive_only`` the rows whose
-            response is zero, negative or missing are left out of this model."""
+            """The GBMs tab settings as build_gbm arguments: (features, params, keyword arguments). Shared by the
+            GBM build and the Tuning tab, so both use the same features, constraints and offsets."""
             available_features = _gbm_features_from_spec(feat_df, all_cols, response(), weight())
             feats = [c for c in (input.gbm_features() or []) if c in available_features]
-            if not feats:
-                ui.notification_show("Select at least one feature", type="warning")
-                return
             params = dict(
                 objective=input.gbm_objective(),
                 num_iterations=int(input.gbm_rounds()),
@@ -2791,6 +3194,26 @@ def make_app(
                 gbm_feature_spec.loc[~gbm_feature_spec["feature"].isin(selected_monotone), "monotonicity"] = ""
             if input.gbm_objective() == "tweedie":
                 params["tweedie_variance_power"] = input.gbm_tweedie_p()
+            build_kwargs = dict(
+                init_score=input.gbm_offset(),
+                feature_table=gbm_feature_spec,
+                interaction_groups=list(input.gbm_groups() or []) or None,
+                num_threads=num_threads,
+                weight_basis=input.gbm_weight_basis(),
+                treatments=treatments_from_spec(d0, feat_df, feats),
+                positive_response=positive_only,
+            )
+            return feats, params, build_kwargs
+
+        def _fit_gbm(
+            positive_only: bool,
+        ):
+            """Build a GBM from the GBMs tab settings and add it to the session. With ``positive_only`` the rows whose
+            response is zero, negative or missing are left out of this model."""
+            feats, params, build_kwargs = _gbm_settings(positive_only)
+            if not feats:
+                ui.notification_show("Select at least one feature", type="warning")
+                return
             with ui.Progress(min=0, max=1) as prog:
                 prog.set(0.2, message="GBM", detail="training")
                 try:
@@ -2800,14 +3223,8 @@ def make_app(
                         weight(),
                         feats,
                         params,
-                        init_score=input.gbm_offset(),
-                        feature_table=gbm_feature_spec,
-                        interaction_groups=list(input.gbm_groups() or []) or None,
                         shap_sample=input.gbm_shap(),
-                        num_threads=num_threads,
-                        weight_basis=input.gbm_weight_basis(),
-                        treatments=treatments_from_spec(d0, feat_df, feats),
-                        positive_response=positive_only,
+                        **build_kwargs,
                     )
                 except NonPositiveResponseError as e:
                     ui.modal_show(_positive_response_modal(e.count, e.total, "GBM", "gbm_positive_ok"))
@@ -2838,6 +3255,322 @@ def make_app(
             """After the user agrees, build the GBM on the rows with a response above 0. The data itself is not changed."""
             ui.modal_remove()
             _fit_gbm(True)
+
+        @reactive.effect
+        @reactive.event(input.gbm_load_bundle)
+        async def _load_gbm_bundle():
+            """Browse to a saved GBM model bundle (or model.pkl) and add it to the session, so its tables and plots show again."""
+            path = await asyncio.to_thread(
+                pick_file,
+                "Choose a model bundle",
+                [("Model bundle", ["*.zip", "*.pkl", "*.pickle"])],
+            )
+            if not path:
+                return
+            try:
+                model = read_gbm_pickle(path)
+            except Exception as e:
+                _notify_error("Could not read the model bundle", e)
+                return
+            problem = gbm_bundle_problem(model, d0, response(), weight())
+            if problem:
+                ui.notification_show(f"Not loaded: {problem}", type="error", duration=None)
+                return
+            ms = gbm_models() + [model]
+            gbm_models.set(ms)
+            chart_default_model.set(f"gbm:{len(ms) - 1}")
+            ui.update_select("gbm_model", choices={str(i): x.name for i, x in enumerate(ms)}, selected=str(len(ms) - 1))
+            ranked = _ranked_features(d0, model, "gbm", list(model.features))
+            ui.update_select("gbm_rb_feature", choices=ranked)
+            ui.update_select("gbm_shap_feature", choices=ranked)
+            ui.notification_show(f"Loaded {model.name} from {Path(path).name}.", type="message")
+
+        gbm_tune_state = reactive.value(None)  # the last tuning run (a TuningResult)
+        gbm_tune_active = reactive.value(None)  # the id of the tuning run in progress, for Stop and save
+        gbm_tune_job = reactive.value(None)  # the running search: its progress and, when done, its result
+        gbm_tune_previous = reactive.value(None)  # the GBMs tab values from before that run, for Restore
+
+        def _set_gbm_inputs(values: dict):
+            """Write settings into the GBMs tab inputs. ``values`` maps a setting name to its value."""
+            for name, value in values.items():
+                input_id = TUNED_GBM_INPUTS[name]
+                if name in TUNED_INT_SETTINGS:
+                    ui.update_numeric(input_id, value=int(value))
+                else:
+                    ui.update_numeric(input_id, value=float(value))
+
+        def _start_gbm_tuning_job(
+            positive_only: bool = False,
+        ):
+            """Start the search on a background thread and return its job record. The Tuning tab polls the job, so
+            the Stop button and the progress stay responsive while it runs. With ``positive_only`` the rows whose
+            response is zero, negative or missing are left out of every trial."""
+            feats, params, build_kwargs = _gbm_settings(positive_only)
+            if not feats:
+                ui.notification_show("Select at least one feature on the GBMs tab first.", type="warning")
+                return None
+            try:
+                n_trials = int(input.gbm_tune_trials())
+                seed = int(input.gbm_tune_seed())
+                split = input.gbm_tune_split()
+                folds = int(input.gbm_tune_folds())
+                holdout = float(input.gbm_tune_holdout())
+                fold_by = input.gbm_tune_fold_by()
+                fold_column = input.gbm_tune_fold_column() if fold_by in COLUMN_FOLD_METHODS else None
+                if split == "cv" and fold_by in COLUMN_FOLD_METHODS and fold_column not in all_cols:
+                    raise ValueError(f"choose a column for the {FOLD_METHODS[fold_by].lower()} folds")
+                timeout = float(input.gbm_tune_timeout() or 0) or None
+                method = input.gbm_tune_method()
+                ranges = _tuning_ranges_from_inputs(input)
+            except (TypeError, ValueError) as e:
+                ui.notification_show(f"Check the tuning settings: {e}", type="warning")
+                return None
+            previous = {name: input[input_id]() for name, input_id in TUNED_GBM_INPUTS.items()}
+            run_id = uuid.uuid4().hex
+            job = {
+                "run_id": run_id,
+                "method": method,
+                "n_trials": n_trials,
+                "timeout": timeout,
+                "trials": 0,
+                "started": time.time(),
+                "done": False,
+                "result": None,
+                "error": None,
+                "previous": previous,
+            }
+            d, response_name, weight_name = d0, response(), weight()
+
+            def on_trial(count):
+                job["trials"] = count
+
+            def worker():
+                try:
+                    job["result"] = tune_gbm(
+                        d,
+                        response_name,
+                        weight_name,
+                        feats,
+                        params,
+                        n_trials=n_trials,
+                        seed=seed,
+                        split=split,
+                        folds=folds,
+                        fold_by=fold_by,
+                        fold_column=fold_column,
+                        holdout=holdout,
+                        method=method,
+                        ranges=ranges,
+                        timeout=timeout,
+                        on_trial=on_trial,
+                        run_id=run_id,
+                        **build_kwargs,
+                    )
+                except BaseException as e:  # reported on the Tuning tab; a stop is handled by the search itself
+                    job["error"] = e
+                finally:
+                    job["done"] = True
+
+            # a run is stopped (and saved) when its browser session ends, for example when the tab is closed
+            current = get_current_session()
+            if current is not None:
+                current.on_ended(lambda: request_stop(run_id))
+            threading.Thread(target=worker, daemon=True).start()
+            gbm_tune_active.set(run_id)
+            return job
+
+        @reactive.effect
+        @reactive.event(input.gbm_tune_run, ignore_init=True)
+        def _run_gbm_tuning():
+            """Start a tuning run. The Tuning tab's progress and results are handled by _poll_gbm_tuning. A gamma
+            objective with rows that have no positive response asks first, as Build GBM does."""
+            if input.gbm_objective() == "gamma":
+                problem = gamma_rows_without_positive_response(d0, response(), weight(), "gamma")
+                if problem is not None:
+                    ui.modal_show(
+                        _positive_response_modal(
+                            problem[0], problem[1], "GBM", "gbm_tune_positive_ok", action="Tune"
+                        )
+                    )
+                    return
+            job = _start_gbm_tuning_job()
+            if job is not None:
+                gbm_tune_job.set(job)
+
+        @reactive.effect
+        @reactive.event(input.gbm_tune_positive_ok)
+        def _run_gbm_tuning_positive():
+            """After the user agrees, tune on the rows with a response above 0. The data itself is not changed."""
+            ui.modal_remove()
+            job = _start_gbm_tuning_job(positive_only=True)
+            if job is not None:
+                gbm_tune_job.set(job)
+
+        @reactive.effect
+        def _poll_gbm_tuning():
+            """Show the progress of the running search, then put its results on the Tuning tab when it ends."""
+            job = gbm_tune_job()
+            if job is None:
+                return
+            if not job["done"]:
+                reactive.invalidate_later(1)
+                label = METHOD_LABELS[job["method"]]
+                detail = f"{label}: {job['trials']} of {job['n_trials']} trials, {time.time() - job['started']:.0f}s"
+                if job["timeout"]:
+                    detail += f" of {job['timeout']:.0f}s"
+                ui.notification_show(f"Tuning {detail}", id="gbm_tune_progress", duration=None, type="message")
+                return
+            ui.notification_remove("gbm_tune_progress")
+            gbm_tune_job.set(None)
+            gbm_tune_active.set(None)
+            if job["error"] is not None:
+                _notify_error("Tuning failed", job["error"])
+                return
+            result = job["result"]
+            gbm_tune_previous.set(job["previous"])
+            gbm_tune_state.set(result)
+            _set_gbm_inputs(result.best_params)
+            saved = f" Saved to {result.saved_to}." if result.saved_to else ""
+            if result.stop_reason == "finished":
+                ui.notification_show(
+                    f"Tuning finished: validation loss {result.best_value:.5f} (before: {result.baseline_value:.5f}). "
+                    f"The GBMs tab now uses the best settings.{saved}",
+                    type="message",
+                    duration=12,
+                )
+            else:
+                reason = {
+                    "timeout": "the time limit was reached",
+                    "cancelled": "you asked it to stop",
+                    "interrupted": "it was interrupted",
+                }.get(result.stop_reason, f"it stopped: {result.error}")
+                ui.notification_show(
+                    f"Tuning stopped early because {reason}. The best settings so far are on the GBMs tab.{saved}",
+                    type="warning",
+                    duration=None,
+                )
+
+        @reactive.effect
+        @reactive.event(input.gbm_tune_stop)
+        def _stop_gbm_tuning():
+            """Stop the search after its current trial. The best settings found so far are still saved and applied."""
+            run_id = gbm_tune_active()
+            if run_id and request_stop(run_id):
+                ui.notification_show(
+                    "Stopping after the trial in progress. The best settings so far will be saved.", type="message"
+                )
+            else:
+                ui.notification_show("No tuning is running.", type="warning")
+
+        @reactive.effect
+        @reactive.event(input.gbm_tune_load)
+        async def _load_gbm_best_parameters():
+            """Browse to a best_params JSON (or a tuning zip) and put its settings on the GBMs tab."""
+            path = await asyncio.to_thread(
+                pick_file,
+                "Choose a best parameters file",
+                [("Tuning results", ["*.json", "*.zip"])],
+            )
+            if not path:
+                return
+            try:
+                params = read_best_parameters(path)
+            except Exception as e:
+                _notify_error("Could not read the best parameters", e)
+                return
+            known = {name: value for name, value in params.items() if name in TUNED_GBM_INPUTS}
+            if not known:
+                ui.notification_show(
+                    "The file has no GBM settings that the Tuning tab knows about.", type="warning"
+                )
+                return
+            previous = {name: input[input_id]() for name, input_id in TUNED_GBM_INPUTS.items()}
+            try:
+                _set_gbm_inputs(known)
+            except (TypeError, ValueError) as e:
+                _notify_error("Could not apply the best parameters", e)
+                return
+            gbm_tune_previous.set(previous)
+            ignored = sorted(set(params) - set(known))
+            note = f" Not used: {', '.join(ignored)}." if ignored else ""
+            ui.notification_show(
+                f"Loaded best parameters from {Path(path).name} onto the GBMs tab.{note} Restore brings back the "
+                "settings from before.",
+                type="message",
+                duration=10,
+            )
+
+        @reactive.effect
+        @reactive.event(input.gbm_tune_restore)
+        def _restore_gbm_settings():
+            """Put back the GBMs tab settings from before the last tuning run."""
+            previous = gbm_tune_previous()
+            if not previous:
+                ui.notification_show("There is no tuning run to undo.", type="warning")
+                return
+            _set_gbm_inputs(previous)
+            gbm_tune_previous.set(None)
+            gbm_tune_state.set(None)
+            ui.notification_show("Restored the GBMs tab settings from before the tuning.", type="message")
+
+        @render.text
+        def gbm_tune_status():
+            """What the last tuning run found, against the settings it started from."""
+            result = gbm_tune_state()
+            if result is None:
+                return "No tuning run yet. The GBMs tab settings are the baseline the search has to beat."
+            change = (
+                (result.best_value - result.baseline_value) / abs(result.baseline_value) if result.baseline_value else 0.0
+            )
+            stopped = {
+                "finished": "finished",
+                "timeout": "stopped at the time limit",
+                "cancelled": "stopped by you",
+                "interrupted": "interrupted",
+                "error": f"stopped after an error ({result.error})",
+            }[result.stop_reason]
+            saved = f" Saved to {result.saved_to}." if result.saved_to else ""
+            return (
+                f"Best {result.best_value:.5f} vs {result.baseline_value:.5f} before ({change:+.2%}) after "
+                f"{result.n_trials} trials, {result.elapsed:.0f}s, {METHOD_LABELS[result.method]}: {stopped}. "
+                f"Validation rows {result.validation_rows:,}; training rows {result.training_rows:,}.{saved}"
+            )
+
+        @render_widget
+        def gbm_tune_plot():
+            """Each trial's validation loss, and the best value found so far."""
+            from plotly import graph_objects as go
+
+            result = gbm_tune_state()
+            table = result.trials if result is not None else pd.DataFrame()
+            widget = go.FigureWidget(_json_safe_figure(trials_figure(table)))
+            widget._config = {"responsive": True}  # redraw to the panel's width when the window or sidebar changes
+            return widget
+
+        @render.data_frame
+        def gbm_tune_best():
+            """The settings the tuning changed: before and after."""
+            result = gbm_tune_state()
+            if result is None:
+                return render.DataGrid(pd.DataFrame(columns=["Setting", "Before", "After"]), height="120px")
+            previous = gbm_tune_previous() or {}
+            rows = [
+                {
+                    "Setting": name,
+                    "Before": previous.get(name),
+                    "After": result.best_params.get(name),
+                }
+                for name in TUNED_GBM_INPUTS
+            ]
+            return render.DataGrid(pd.DataFrame(rows), height="220px")
+
+        @render.data_frame
+        def gbm_tune_trials_table():
+            """Every trial: its validation loss, state and settings."""
+            result = gbm_tune_state()
+            if result is None:
+                return render.DataGrid(pd.DataFrame(columns=["trial", "validation loss", "state"]), height="120px")
+            return render.DataGrid(_show(result.trials), height="320px")
 
         @render_widget
         def gbm_eval_plot():
@@ -2999,9 +3732,8 @@ def make_app(
             else:
                 ui.update_numeric("gbm_shap_banding", value=0)
 
-        @render.text
-        def gbm_shap_note():
-            """Note under the GBM SHAP chart: whether SHAP values exist and how they are scaled."""
+        def _shap_note_text() -> str:
+            """Note under the GBM SHAP charts: whether SHAP values exist and how they are scaled."""
             models = gbm_models()
             selected = input.gbm_model()
             if not models or not selected:
@@ -3012,6 +3744,16 @@ def make_app(
             if model.link != "log":
                 return "Mean centered SHAP contributions are shown on the model's link scale."
             return "Mean SHAP relativities are centered on the filtered SHAP sample."
+
+        @render.text
+        def gbm_shap_note():
+            """Note under the SHAP Relativities chart."""
+            return _shap_note_text()
+
+        @render.text
+        def gbm_beeswarm_note():
+            """Note under the beeswarm chart."""
+            return _shap_note_text()
 
         @reactive.calc
         def gbm_shap_summary():
@@ -3042,6 +3784,51 @@ def make_app(
         def gbm_shap_rel_table():
             """Table behind the GBM mean SHAP chart."""
             return render.DataGrid(_show(_label_weight_column(gbm_shap_summary(), weight())), height="300px")
+
+        @render_widget
+        def gbm_beeswarm():
+            """SHAP beeswarm for the most important features of the chosen GBM, on the filtered rows."""
+            model = _current(gbm_models, "gbm_model")
+            req(model.SHAP is not None)
+            labels = {f: feature_label(feat_df, f) for f in model.features}
+            return _json_safe_figure(
+                charts.shap_beeswarm_figure(
+                    d0,
+                    model,
+                    filt()["total"],
+                    max_features=int(input.gbm_bee_top() or 15),
+                    labels=labels,
+                )
+            )
+
+        @reactive.calc
+        def gbm_interaction_matrix():
+            """Mean absolute SHAP interaction for each feature pair of the chosen GBM, on the filtered rows (sampled)."""
+            model = _current(gbm_models, "gbm_model")
+            return shap_interaction_matrix(model, d0, filt()["total"])
+
+        @render.text
+        def gbm_interaction_note():
+            """Note above the interaction heatmap: how many rows the interactions are taken from."""
+            if not gbm_models() or not input.gbm_model():
+                return "Build a GBM to view feature interactions."
+            rows = min(INTERACTION_MAX_ROWS, int(np.count_nonzero(filt()["total"])))
+            return (
+                f"Mean absolute SHAP interaction for each pair of features, from {rows:,} sampled filtered rows "
+                "(link scale). Larger values mean the model combines the two features more strongly."
+            )
+
+        @render_widget
+        def gbm_interaction_heatmap():
+            """Heatmap of the SHAP interaction between each pair of GBM features."""
+            matrix = gbm_interaction_matrix()
+            labels = {f: feature_label(feat_df, f) for f in matrix.index}
+            return _json_safe_figure(charts.interaction_heatmap_figure(matrix, labels))
+
+        @render.data_frame
+        def gbm_interaction_table():
+            """The strongest feature pairs of the chosen GBM, ranked by their mean absolute SHAP interaction."""
+            return render.DataGrid(_show(top_interactions(gbm_interaction_matrix(), n=15)), height="300px")
 
         @render_widget
         def gbm_rb_plot():
@@ -3214,6 +4001,18 @@ def make_app(
             return train, test
 
         @reactive.effect
+        @reactive.event(input.overlay_browse, ignore_init=True)
+        async def _overlay_browse_data():
+            """Pick the in-sample CSV with a file dialog and fill in its path."""
+            await _browse_csv_into("overlay_path", "Choose the in-sample CSV")
+
+        @reactive.effect
+        @reactive.event(input.overlay_test_browse, ignore_init=True)
+        async def _overlay_browse_test_data():
+            """Pick the out-of-sample test CSV with a file dialog and fill in its path."""
+            await _browse_csv_into("overlay_test_path", "Choose the out-of-sample test CSV")
+
+        @reactive.effect
         @reactive.event(input.overlay_test_load, ignore_init=True)
         async def _overlay_load_test_data():
             """Load the out-of-sample test CSV named on the Overlays tab."""
@@ -3296,17 +4095,24 @@ def make_app(
             model,
         ):
             """(modelled features, non-modelled features): the base model's features, then the other columns of the
-            data (without the response, weight and train_test)."""
-            modelled = _ranked_features(d0, model, family, model_features(family, model))  # most important first
+            data (without the response, weight and train_test). Only features the feature specification marks
+            overlays_valid = feature are offered, since the suggestions are calculated on those alone."""
+            valid = overlays_valid_features(feat_df)
+            modelled = [
+                f
+                for f in _ranked_features(d0, model, family, model_features(family, model))  # most important first
+                if f in valid
+            ]
             excluded = {response(), weight(), *NOT_NON_MODELLED}
-            others = [c for c in d0.columns if c not in set(modelled) and c not in excluded]
+            others = [c for c in d0.columns if c in valid and c not in set(modelled) and c not in excluded]
             return modelled, others
 
         @reactive.effect
         def _overlay_feature_choices():
             """The features of the chosen base model in two groups; a new base model clears the suggestions of the old."""
             key = input.overlay_model()
-            if not key or not overlay_models():
+            # the drop-down can still hold a key for a model that has been removed (e.g. by Keep only this model)
+            if not key or key not in overlay_models():
                 return
             family, model = model_by_key(key)
             modelled, others = overlay_feature_groups(family, model)
@@ -3332,12 +4138,26 @@ def make_app(
             overlay_candidate.set(overlay_candidates().get(input.overlay_feature_plot()))
             overlay_check_state.set(None)
 
+        def _ranges_from_inputs():
+            """The three ranges typed on the Overlays tab as a tuple, or None when they are not usable (no warning)."""
+            values = (input.overlay_range_narrow(), input.overlay_range_middle(), input.overlay_range_wide())
+            return None if check_interval_percents(values) else tuple(float(v) for v in values)
+
+        def overlay_percents():
+            """The ranges for a new calculation; warns and returns None when they are not usable."""
+            values = (input.overlay_range_narrow(), input.overlay_range_middle(), input.overlay_range_wide())
+            problem = check_interval_percents(values)
+            if problem:
+                ui.notification_show(f"Ranges: {problem}.", type="warning", duration=10)
+                return None
+            return tuple(float(v) for v in values)
+
         @reactive.effect
         @reactive.event(input.overlay_calc, ignore_init=True)
         async def _overlay_calculate():
             """Calculate suggested band relativities for every feature of the base model from the training rows, with bootstrap ranges."""
             key = input.overlay_model()
-            if not key:
+            if not key or key not in overlay_models():
                 ui.notification_show("Choose a base model first.", type="warning")
                 return
             family, model = model_by_key(key)
@@ -3348,7 +4168,9 @@ def make_app(
             modelled, others = overlay_feature_groups(family, model)
             features = modelled + others
             if not features:
-                ui.notification_show("The base model has no features in this data.", type="warning")
+                ui.notification_show(
+                    "No features are marked overlays_valid = feature in the feature specification.", type="warning"
+                )
                 return
             response_name = response_for(family, model)
             try:
@@ -3358,6 +4180,9 @@ def make_app(
                 _notify_error("Could not score the data with the base model", e)
                 return
             samples = int(input.overlay_samples() or 500)
+            percents = overlay_percents()
+            if percents is None:
+                return
             source = "unseen" if overlay_data() is not None else "training"
             candidates, skipped = {}, []
             with ui.Progress(min=0, max=len(features)) as progress:
@@ -3374,7 +4199,8 @@ def make_app(
                         keys = band_starts(train[feature], banding, levels, minimum, maximum)
                         suggestion = suggest(
                             band_table(actual, expected, keys),
-                            bootstrap_intervals(actual, expected, keys, samples=samples),
+                            bootstrap_intervals(actual, expected, keys, samples=samples, percents=percents),
+                            percents=percents,
                         )
                     except Exception:
                         skipped.append(feature)
@@ -3392,6 +4218,7 @@ def make_app(
                         "training_rows": len(train),
                         "response": response_name,
                         "source": source,
+                        "percents": percents,
                     }
                     progress.set(number, message="Calculating suggestions", detail=f"{feature} done")
                     await asyncio.sleep(0)
@@ -3431,9 +4258,10 @@ def make_app(
                     "Actual": s["A"].round(2).to_numpy(),
                     "Expected": s["E"].round(2).to_numpy(),
                     "A/E": s["AE"].round(4).to_numpy(),
-                    "99% range": [f"{lo:.3f} to {hi:.3f}" for lo, hi in zip(s["lo99"], s["hi99"])],
-                    "95% range": [f"{lo:.3f} to {hi:.3f}" for lo, hi in zip(s["lo95"], s["hi95"])],
-                    "90% range": [f"{lo:.3f} to {hi:.3f}" for lo, hi in zip(s["lo90"], s["hi90"])],
+                    **{
+                        range_label(tag): [f"{lo:.3f} to {hi:.3f}" for lo, hi in zip(s[f"lo{tag}"], s[f"hi{tag}"])]
+                        for tag in reversed(interval_tags(cand["percents"]))
+                    },
                     "Status": s["status"].to_numpy(),
                     "Relativity": s["relativity"]
                     .round(4)
@@ -3449,7 +4277,8 @@ def make_app(
             if cand is None:
                 return ui.p(
                     "Choose a base model, then press Calculate suggestions to calculate every feature. The suggestions use the "
-                    "in-sample data if loaded, otherwise the training rows. " + OVERLAY_RULE,
+                    "in-sample data if loaded, otherwise the training rows. "
+                    + interval_rule(_ranges_from_inputs() or INTERVAL_PERCENTS),
                     class_="text-muted small",
                 )
             if cand["levels"] is not None:
@@ -3458,7 +4287,7 @@ def make_app(
                 desc = f"banding {cand['banding']:g}"
             return ui.p(
                 f"{cand['model'].name}, feature {cand['feature']}, {desc}, from "
-                f"{cand['training_rows']:,} {cand['source']} rows. {OVERLAY_RULE} Edit the Relativity column to "
+                f"{cand['training_rows']:,} {cand['source']} rows. {interval_rule(cand['percents'])} Edit the Relativity column to "
                 "change any band; bands you don't change keep the suggested value.",
                 class_="text-muted small",
             )
@@ -3471,7 +4300,7 @@ def make_app(
             actual = train[item["response"]].to_numpy(dtype=float)
             keys = overlay.band_keys(train[overlay.feature])
             table = band_table(actual, expected, keys).join(
-                bootstrap_intervals(actual, expected, keys, samples=500), how="left"
+                bootstrap_intervals(actual, expected, keys, samples=500, percents=overlay.percents), how="left"
             )
             rel = np.array(
                 [
@@ -3482,8 +4311,8 @@ def make_app(
             )
             labels = [band_label(start, overlay.banding, overlay.levels or None) for start in table.index]
             return [
-                build_range_figure(table, labels, overlay.feature, overlay.base_name),
-                build_ae_figure(table, rel, labels, overlay.feature),
+                build_range_figure(table, labels, overlay.feature, overlay.base_name, overlay.percents),
+                build_ae_figure(table, rel, labels, overlay.feature, overlay.percents),
             ]
 
         def build_ae_figure(
@@ -3491,20 +4320,18 @@ def make_app(
             rel,
             labels,
             feature: str,
+            percents=INTERVAL_PERCENTS,
         ):
-            """A/E by band before and after the relativities (rel), with the shaded 99%, 95% and 90% ranges of the
+            """A/E by band before and after the relativities (rel), with the shaded central ranges of the
             adjusted A/E (the base ranges divided by the relativity) and the share of rows per band."""
+            tags = interval_tags(percents)
             actual, expected = s["A"].to_numpy(dtype=float), s["E"].to_numpy(dtype=float)
             ae_base = actual / expected
             ae_adjusted = actual / (expected * rel)
             go_ = charts._go()
             fig = go_.Figure()
-            # shaded 99%, 95% and 90% ranges of the adjusted A/E (the base ranges divided by the relativity)
-            for tag, colour in (
-                ("99", "rgba(148,103,189,0.16)"),
-                ("95", "rgba(255,127,14,0.24)"),
-                ("90", "rgba(44,160,44,0.34)"),
-            ):
+            # shaded ranges of the adjusted A/E (the base ranges divided by the relativity)
+            for tag, colour in zip(reversed(tags), _RANGE_SHADING):
                 lo = s[f"lo{tag}"].to_numpy(dtype=float) / rel
                 hi = s[f"hi{tag}"].to_numpy(dtype=float) / rel
                 fig.add_trace(
@@ -3514,7 +4341,7 @@ def make_app(
                         fill="toself",
                         fillcolor=colour,
                         line=dict(width=0),
-                        name=f"{tag}% range",
+                        name=range_label(tag),
                         hoverinfo="skip",
                     )
                 )
@@ -3582,24 +4409,22 @@ def make_app(
             rel_by_start = edited_relativities()
             rel = np.array([rel_by_start.get(float(start)) or 1.0 for start in s.index], dtype=float)
             labels = [band_label(start, cand["banding"], cand["levels"]) for start in s.index]
-            return _json_safe_figure(build_ae_figure(s, rel, labels, cand["feature"]))
+            return _json_safe_figure(build_ae_figure(s, rel, labels, cand["feature"], cand["percents"]))
 
         def build_range_figure(
             s,
             labels,
             feature: str,
             model_name: str,
+            percents=INTERVAL_PERCENTS,
         ):
-            """A/E by band with its 99% (thin), 95% and 90% (thicker) ranges, as on the Overlays tab."""
+            """A/E by band with its central ranges (widest thinnest, narrowest darkest), as on the Overlays tab."""
+            tags = interval_tags(percents)
             go_ = charts._go()
             ae = s["AE"].to_numpy(dtype=float)
             fig = go_.Figure()
-            # shaded areas for the 99%, 95% and 90% ranges (the 90% area is the darkest, inside the others)
-            for tag, colour in (
-                ("99", "rgba(148,103,189,0.16)"),
-                ("95", "rgba(255,127,14,0.24)"),
-                ("90", "rgba(44,160,44,0.34)"),
-            ):
+            # shaded areas for the central ranges (the narrowest is the darkest, inside the others)
+            for tag, colour in zip(reversed(tags), _RANGE_SHADING):
                 lo, hi = s[f"lo{tag}"].to_numpy(dtype=float), s[f"hi{tag}"].to_numpy(dtype=float)
                 fig.add_trace(
                     go_.Scatter(
@@ -3608,7 +4433,7 @@ def make_app(
                         fill="toself",
                         fillcolor=colour,
                         line=dict(width=0),
-                        name=f"{tag}% range",
+                        name=range_label(tag),
                         hoverinfo="skip",
                     )
                 )
@@ -3632,13 +4457,16 @@ def make_app(
                     line=dict(color=charts.PALETTE[0]),
                     marker=dict(size=9, color=charts.PALETTE[0], line=dict(color="white", width=1)),
                     customdata=np.column_stack(
-                        [s["n"].to_numpy(), s["lo99"], s["hi99"], s["lo95"], s["hi95"], s["lo90"], s["hi90"]]
+                        [s["n"].to_numpy()]
+                        + [s[f"{side}{tag}"].to_numpy(dtype=float) for tag in reversed(tags) for side in ("lo", "hi")]
                     ),
                     hovertemplate=(
                         "%{x}<br>A/E %{y:.4f}<br>rows %{customdata[0]:,.0f}<br>"
-                        "99%: %{customdata[1]:.3f} to %{customdata[2]:.3f}<br>"
-                        "95%: %{customdata[3]:.3f} to %{customdata[4]:.3f}<br>"
-                        "90%: %{customdata[5]:.3f} to %{customdata[6]:.3f}<extra></extra>"
+                        + "".join(
+                            f"{tag}%: %{{customdata[{2 * i + 1}]:.3f}} to %{{customdata[{2 * i + 2}]:.3f}}<br>"
+                            for i, tag in enumerate(reversed(tags))
+                        )
+                        + "<extra></extra>"
                     ),
                 )
             )
@@ -3663,12 +4491,12 @@ def make_app(
 
         @render_widget
         def overlay_range_plot():
-            """A/E by band with its 99% (thin), 95% and 90% (thicker) ranges, coloured by the rule's status."""
+            """A/E by band with its central ranges (widest thinnest, narrowest darkest), coloured by the rule's status."""
             cand = overlay_candidate()
             req(cand is not None)
             s = cand["suggestion"]
             labels = [band_label(start, cand["banding"], cand["levels"]) for start in s.index]
-            return _json_safe_figure(build_range_figure(s, labels, cand["feature"], cand["model"].name))
+            return _json_safe_figure(build_range_figure(s, labels, cand["feature"], cand["model"].name, cand["percents"]))
 
         @render.data_frame
         def overlay_grid():
@@ -3693,7 +4521,7 @@ def make_app(
         @reactive.effect
         @reactive.event(input.overlay_check, ignore_init=True)
         def _overlay_check():
-            """Check the edited relativities: warn about values outside the 99% range and 'Adjust' bands left at 1, and show the balanced A/E."""
+            """Check the edited relativities: warn about values outside the widest range and 'Adjust' bands left at 1, and show the balanced A/E."""
             cand = overlay_candidate()
             if cand is None:
                 ui.notification_show("Calculate the suggestions first.", type="warning")
@@ -3703,10 +4531,11 @@ def make_app(
             rel = np.array([relativities.get(float(start)) or 1.0 for start in s.index])
             adjusted_expected = s["E"].to_numpy() * rel
             warnings = check_relativities(relativities)
-            for start, r, lo, hi, status in zip(s.index, rel, s["lo99"], s["hi99"], s["status"]):
+            widest = interval_tags(cand["percents"])[-1]
+            for start, r, lo, hi, status in zip(s.index, rel, s[f"lo{widest}"], s[f"hi{widest}"], s["status"]):
                 label = band_label(start, cand["banding"], cand["levels"])
                 if r != 1.0 and (r < lo or r > hi):
-                    warnings.append(f"{label}: relativity {r:.3f} is outside its 99% range ({lo:.3f} to {hi:.3f}).")
+                    warnings.append(f"{label}: relativity {r:.3f} is outside its {range_label(widest)} ({lo:.3f} to {hi:.3f}).")
                 if status == "Adjust" and r == 1.0:
                     warnings.append(f"{label}: the rule says adjust, but the relativity is 1.")
             overlay_check_state.set({"total": float(s["A"].sum() / adjusted_expected.sum()), "warnings": warnings})
@@ -3754,6 +4583,8 @@ def make_app(
                 levels=cand["levels"] or [],
                 minimum=cand.get("minimum"),
                 maximum=cand.get("maximum"),
+                percents=cand["percents"],
+                rule=interval_rule(cand["percents"]),
             )
             overlays.set(
                 overlays()
@@ -4122,6 +4953,21 @@ def make_app(
             elif count == 0 and current == "app":
                 ui.update_radio_buttons("score_source", selected="gbm_pkl")
 
+        async def _browse_csv_into(input_id: str, title: str):
+            """Open a file dialog on the host computer and put the chosen path in the text box ``input_id``.
+
+            The dialog blocks until it is closed, so it runs in a worker thread and other sessions keep responding.
+            """
+            path = await asyncio.to_thread(pick_file, title)
+            if path:
+                ui.update_text(input_id, value=path)
+
+        @reactive.effect
+        @reactive.event(input.score_browse, ignore_init=True)
+        async def _score_browse_data():
+            """Pick the scoring CSV with a file dialog and fill in its path."""
+            await _browse_csv_into("score_path", "Choose the unseen-data CSV")
+
         async def read_csv_path(path: str) -> pd.DataFrame:
             """Read a cleaned CSV in chunks, showing progress; raises if the file is empty or unreadable."""
             chunks = []
@@ -4336,7 +5182,11 @@ def make_app(
                                 input.score_weight() or "N",
                                 objective,
                                 power or 1.5,
-                                weight_basis=model_weight_basis(loaded["model"]),
+                                weight_basis=(
+                                    ratebook_weight_basis(loaded["model"])
+                                    if loaded["kind"] == "ratebook"
+                                    else model_weight_basis(loaded["model"])
+                                ),
                             )
                         except Exception as e:
                             metrics_error = str(e)

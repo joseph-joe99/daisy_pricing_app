@@ -105,6 +105,8 @@ class Ratebook:
     model_name: str = ""
     weight_basis: str | None = None  # how the model used its weight; None for ratebooks written before it was recorded
     weight: str = "N"
+    # (feature_a, feature_b, DataFrame(level_a, level_b, factor)) for each interaction between two features
+    interactions: list = field(default_factory=list)
 
 
 def read_ratebook(path) -> Ratebook:
@@ -119,6 +121,7 @@ def read_ratebook(path) -> Ratebook:
         title = str(rows[0][0] or "") if rows else ""
         base_prediction, base_levels, in_table = None, {}, False
         weight_basis, weight = None, "N"
+        pair_sheets, in_pairs = [], False
         for row in rows[1:]:
             first = row[0] if row else None
             if first == "Base prediction":
@@ -127,6 +130,11 @@ def read_ratebook(path) -> Ratebook:
                     weight_basis, weight = str(row[3]), str(row[5])
             elif first == "feature":
                 in_table = True
+            elif first == "interaction":
+                in_table, in_pairs = False, True
+            elif in_pairs:
+                if row[1] not in (None, "") and row[2] not in (None, "") and row[3] not in (None, ""):
+                    pair_sheets.append((str(row[1]), str(row[2]), str(row[3])))
             elif in_table and first not in (None, ""):
                 base_levels[str(first)] = "" if row[1] is None else str(row[1])
         if base_prediction is None or not np.isfinite(float(base_prediction)) or float(base_prediction) <= 0:
@@ -143,11 +151,83 @@ def read_ratebook(path) -> Ratebook:
             if table.empty:
                 raise ValueError(f"the ratebook sheet for '{feature}' has no relativities")
             features[feature] = table[["level", "relativity"]].reset_index(drop=True)
+        interactions = []
+        for feature_a, feature_b, sheet in pair_sheets:
+            if sheet not in workbook.sheetnames:
+                raise ValueError(f"the ratebook has no sheet for the interaction {feature_a} x {feature_b}")
+            pairs = pd.DataFrame(
+                list(workbook[sheet].iter_rows(values_only=True))[1:], columns=["level_a", "level_b", "factor"]
+            )
+            pairs = pairs.dropna(subset=["level_a", "level_b", "factor"]).reset_index(drop=True)
+            interactions.append((feature_a, feature_b, pairs))
     finally:
         workbook.close()
     return Ratebook(
-        float(base_prediction), features, base_levels, title.removesuffix(" ratebook"), weight_basis, weight
+        float(base_prediction),
+        features,
+        base_levels,
+        title.removesuffix(" ratebook"),
+        weight_basis,
+        weight,
+        interactions,
     )
+
+
+def ratebook_weight_basis(ratebook: Ratebook) -> str:
+    """The weight basis for metrics on a ratebook's predictions: ``total`` where ``score_ratebook`` scales the rates
+    to totals, otherwise ``average``. A ratebook with no recorded basis (for example one without a weight column) was
+    never scaled, so its predictions are per unit."""
+    return "total" if ratebook.weight_basis in ("total", "rate_weighted") else "average"
+
+
+def _match_feature(feature: str, table: pd.DataFrame, d: pd.DataFrame, notes: list[str]):
+    """Relativity of each row for one feature, and the ratebook level each row matched (None where none matched)."""
+    relativity = table["relativity"].to_numpy(dtype=float)
+    levels_numeric = pd.to_numeric(table["level"], errors="coerce")
+    if levels_numeric.notna().all() and pd.api.types.is_numeric_dtype(d[feature]):
+        order = np.argsort(levels_numeric.to_numpy())
+        levels, relativity = levels_numeric.to_numpy()[order], relativity[order]
+        values = pd.to_numeric(d[feature], errors="coerce").to_numpy(dtype=float)
+        finite = np.isfinite(values)
+        position = np.clip(
+            np.searchsorted(levels, np.where(finite, values, levels[0]), side="right") - 1, 0, len(levels) - 1
+        )
+        applied = np.where(finite, relativity[position], 1.0)
+        matched = np.where(finite, levels[position], None).astype(object)
+        outside = int(np.sum(finite & ((values < levels[0]) | (values > levels[-1]))))
+        if outside:
+            notes.append(
+                f"{feature}: {outside:,} rows are outside the ratebook range "
+                f"({levels[0]:g} to {levels[-1]:g}) and use the nearest band."
+            )
+        if (~finite).sum():
+            notes.append(f"{feature}: {int((~finite).sum()):,} missing values use a relativity of 1.")
+        return applied, matched
+    lookup = dict(zip(table["level"].astype(str), relativity))
+    names = dict(zip(table["level"].astype(str), table["level"]))
+    keys = d[feature].astype(str)
+    mapped = keys.map(lookup)
+    unseen = mapped.isna()
+    if unseen.any():
+        examples = ", ".join(sorted(d.loc[unseen, feature].astype(str).unique())[:5])
+        notes.append(
+            f"{feature}: {int(unseen.sum()):,} rows have levels not in the ratebook "
+            f"({examples}) and use a relativity of 1."
+        )
+    return mapped.fillna(1.0).to_numpy(dtype=float), keys.map(names).to_numpy(dtype=object)
+
+
+def _pair_factor(pairs: pd.DataFrame, matched_a, matched_b) -> np.ndarray:
+    """Interaction factor for each row: the pair table's factor for the two levels the row matched. Rows whose
+    level for either feature is not in the ratebook, or has no cell in the pair table, get a factor of 1."""
+    cells = pd.Series(
+        pairs["factor"].to_numpy(dtype=float),
+        index=pd.MultiIndex.from_arrays([pairs["level_a"].to_numpy(), pairs["level_b"].to_numpy()]),
+    )
+    rows = pd.MultiIndex.from_arrays(
+        [pd.Series(matched_a, dtype=object).to_numpy(), pd.Series(matched_b, dtype=object).to_numpy()]
+    )
+    return cells.reindex(rows).fillna(1.0).to_numpy(dtype=float)
 
 
 def score_ratebook(
@@ -165,44 +245,21 @@ def score_ratebook(
     Numeric features use the band that starts at the nearest ratebook level at or below the value (values
     outside the range take the first / last band). Levels that are not in the ratebook get a relativity of 1
     and are listed in the returned notes.
+
+    Interactions in the ratebook (pair sheets) multiply in the factor for the pair of levels each row matched.
     """
     missing = [feature for feature in ratebook.features if feature not in d.columns]
     if missing:
         raise ValueError("the scoring data is missing ratebook features: " + ", ".join(missing))
-    notes, log_total = [], np.zeros(len(d))
+    notes, log_total, matched = [], np.zeros(len(d)), {}
     for feature, table in ratebook.features.items():
-        relativity = table["relativity"].to_numpy(dtype=float)
-        levels_numeric = pd.to_numeric(table["level"], errors="coerce")
-        if levels_numeric.notna().all() and pd.api.types.is_numeric_dtype(d[feature]):
-            order = np.argsort(levels_numeric.to_numpy())
-            levels, relativity = levels_numeric.to_numpy()[order], relativity[order]
-            values = pd.to_numeric(d[feature], errors="coerce").to_numpy(dtype=float)
-            finite = np.isfinite(values)
-            position = np.clip(
-                np.searchsorted(levels, np.where(finite, values, levels[0]), side="right") - 1, 0, len(levels) - 1
-            )
-            applied = np.where(finite, relativity[position], 1.0)
-            outside = int(np.sum(finite & ((values < levels[0]) | (values > levels[-1]))))
-            if outside:
-                notes.append(
-                    f"{feature}: {outside:,} rows are outside the ratebook range "
-                    f"({levels[0]:g} to {levels[-1]:g}) and use the nearest band."
-                )
-            if (~finite).sum():
-                notes.append(f"{feature}: {int((~finite).sum()):,} missing values use a relativity of 1.")
-        else:
-            lookup = dict(zip(table["level"].astype(str), relativity))
-            mapped = d[feature].astype(str).map(lookup)
-            unseen = mapped.isna()
-            if unseen.any():
-                examples = ", ".join(sorted(d.loc[unseen, feature].astype(str).unique())[:5])
-                notes.append(
-                    f"{feature}: {int(unseen.sum()):,} rows have levels not in the ratebook "
-                    f"({examples}) and use a relativity of 1."
-                )
-            applied = mapped.fillna(1.0).to_numpy(dtype=float)
+        applied, matched[feature] = _match_feature(feature, table, d, notes)
         with np.errstate(divide="ignore"):
             log_total += np.log(applied)
+    for feature_a, feature_b, pairs in ratebook.interactions:
+        factor = _pair_factor(pairs, matched[feature_a], matched[feature_b])
+        with np.errstate(divide="ignore"):
+            log_total += np.log(factor)
     predictions = ratebook.base_prediction * np.exp(log_total)
     if ratebook.weight_basis in ("total", "rate_weighted"):
         if weight_column == "N":

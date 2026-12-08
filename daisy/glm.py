@@ -26,6 +26,46 @@ def strip_comments(text: str) -> str:
     return re.sub(r"(?m)#.*$", "", text).strip()
 
 
+def formula_terms(text: str) -> list[str]:
+    """The terms of a formula: comments removed, then split at each ``+`` or new line outside brackets and quotes."""
+    text = strip_comments(text)
+    terms, buf, depth, quote = [], [], 0, None
+    for ch in text:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in "'\"":
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif (ch == "+" or ch == "\n") and depth == 0:
+            terms.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    terms.append("".join(buf))
+    cleaned = [re.sub(r"\s*\n\s*", " ", t).strip() for t in terms]
+    return [t for t in cleaned if t]
+
+
+def formula_to_text(text: str) -> str:
+    """The formula as text: one term per line, each but the last ending in ``+`` (as in ``glm_formula.csv``)."""
+    return " +\n".join(formula_terms(text)) + "\n"
+
+
+def formula_from_import(text: str) -> str:
+    """The formula from imported text: one term per line (``+`` between terms is also allowed), ``#`` comments
+    removed. Returns the terms joined by `` + ``."""
+    terms = formula_terms(text)
+    if not terms:
+        raise ValueError("the file has no formula terms")
+    return " + ".join(terms)
+
+
 def term_variables(
     term: str,
     columns,
@@ -94,6 +134,8 @@ class Design:
                     match = re.match(r"\s*C\(\s*(?:Q\(['\"]([^'\"]+)['\"]\)|([A-Za-z_]\w*))", factor_name)
                     columns = [next(group for group in match.groups() if group)] if match else []
                 for column in columns:
+                    if column not in data:  # e.g. C(np.where(...)): the name inside is not a column
+                        continue
                     data[column] = pd.Categorical(data[column], categories=factor_info.categories, ordered=True)
         return data
 
@@ -127,10 +169,43 @@ class Design:
             return X
         import patsy
 
-        matrices = patsy.build_design_matrices(
-            [self.design_info], self._data_with_base_levels(d), return_type="dataframe", NA_action="raise"
-        )
+        data = self._data_with_base_levels(d)
+        try:
+            matrices = patsy.build_design_matrices([self.design_info], data, return_type="dataframe", NA_action="raise")
+        except (NotImplementedError, patsy.PatsyError) as error:
+            outside = self._spline_rows_outside_fit(data)
+            if not outside:
+                raise
+            details = "; ".join(
+                f"{name}: {count:,} rows outside the fitted range {low:g} to {high:g}"
+                for name, count, low, high in outside
+            )
+            raise ValueError(
+                f"the data is outside the range this model's spline terms were fitted on ({details}). "
+                "Set min and max caps for these features in the feature specification (banding type 'capped') "
+                "and build the model again, so the caps are applied before scoring."
+            ) from error
         return matrices[0].rename(columns={"Intercept": "(Intercept)"})
+
+    def _spline_rows_outside_fit(
+        self,
+        data: pd.DataFrame,
+    ) -> list[tuple[str, int, float, float]]:
+        """Spline variables (``bs(...)``) with rows outside the range they were fitted on: (name, rows, low, high)."""
+        found = []
+        for factor, factor_info in self.design_info.factor_infos.items():
+            match = re.match(r"\s*bs\(\s*([A-Za-z_]\w*)", factor.name())
+            knots = next(
+                (getattr(t, "_all_knots", None) for t in factor_info.state.get("transforms", {}).values()), None
+            )
+            if not match or knots is None or match.group(1) not in data.columns:
+                continue
+            name, low, high = match.group(1), float(knots[0]), float(knots[-1])
+            values = pd.to_numeric(data[name], errors="coerce")
+            count = int(((values < low) | (values > high)).sum())
+            if count:
+                found.append((name, count, low, high))
+        return found
 
 
 # --------------------------------------------------------------------------- families & IRLS
@@ -479,6 +554,15 @@ class GLMModel:
             out[term] = centred[:, idx] @ beta[idx] if idx else np.zeros(len(X))
         return pd.DataFrame(out)
 
+    def term_importance(
+        self,
+        d: pd.DataFrame,
+    ) -> pd.Series:
+        """Mean |term contribution| x 100 for each model term, most important first. An interaction is its own term,
+        so it is not added into the importance of the features it uses."""
+        tc = self.term_contributions(d)
+        return tc.abs().mean().sort_values(ascending=False) * 100
+
     def feature_contributions(
         self,
         d: pd.DataFrame,
@@ -498,6 +582,24 @@ class GLMModel:
     ) -> list[str]:
         """Sorted feature names used by the model's terms, found among the given columns."""
         return sorted({v for t in self.design.terms for v in term_variables(t, columns)})
+
+    def interaction_pairs(
+        self,
+        columns,
+    ) -> list[tuple[str, str]]:
+        """Feature pairs that share a term, in the order they first appear. A term using three or more features
+        cannot be written to a ratebook exactly, so it raises an error."""
+        pairs = []
+        for term in self.design.terms:
+            names = term_variables(term, columns)
+            if len(names) > 2:
+                raise ValueError(
+                    f"the term '{term}' uses {len(names)} features ({', '.join(names)}): a ratebook can hold "
+                    "interactions between two features only"
+                )
+            if len(names) == 2 and tuple(names) not in pairs:
+                pairs.append(tuple(names))
+        return pairs
 
 
 def build_glm(

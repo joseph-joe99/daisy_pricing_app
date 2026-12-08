@@ -9,7 +9,8 @@ description = "Daisy: build and interpret GLMs and GBMs for insurance pricing wi
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 dependencies = ["pandas>=2.0", "numpy>=1.24", "scipy>=1.10", "patsy>=1.0", "PyALE>=1.2.0", "openpyxl>=3.1",
-                "shiny>=1.0", "shinywidgets>=0.3", "plotly>=5.24", "lightgbm>=4.0"]
+                "shiny>=1.0", "shinywidgets>=0.3", "plotly>=5.24", "lightgbm>=4.0", "optuna>=3.0",
+                "shap>=0.44"]
 
 [project.optional-dependencies]
 maps = ["geopandas>=0.14"]
@@ -19,4 +20,4 @@ dev = ["pytest", "scikit-learn"]
 include = ["daisy*"]
 
 [tool.setuptools.package-data]
-daisy = ["data/*", "images/*"]
+daisy = ["data/*", "images/*", "static/*"]

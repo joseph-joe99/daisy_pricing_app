@@ -32,6 +32,8 @@ from daisy.gbm import (
 )
 from daisy.ratebook import _grid, check_ratebook_link
 from daisy.weights import zero_weight_predictions
+from daisy.specs import ensure_overlays_valid, overlays_valid_features, specification_template
+from daisy.tuning import SEARCH_SPACE, _validation_loss, cv_splits, tune_gbm, validation_split
 
 
 @pytest.fixture(scope="module")
@@ -969,7 +971,7 @@ def test_zero_ae_band_keeps_relativity_one():
         },
         index=[0.0, 1.0],
     )
-    out = suggest(table, intervals)
+    out = suggest(table, intervals, percents=(90, 95, 99))
     assert out.loc[0.0, "status"] == "Adjust" and out.loc[0.0, "relativity"] == 1.0
     assert out.loc[1.0, "status"] == "Adjust" and out.loc[1.0, "relativity"] == pytest.approx(2.0)
 
@@ -1646,6 +1648,7 @@ def _lift_importance_models():
         feature_contributions=lambda frame: pd.DataFrame(
             {"glm_LP_age": np.full(len(frame), 0.2), "glm_LP_make": -np.full(len(frame), 0.05)}
         ),
+        term_importance=lambda frame: pd.Series({"age": 20.0, "make": 5.0}),
     )
     return data, gbm, glm
 
@@ -2286,6 +2289,82 @@ def test_models_apply_their_treatments_to_any_data(d):
     assert untreated.design.treatments == {} and "driver_age" in untreated.fit.columns
 
 
+def _ratebook_interaction_data(n=800, seed=7):
+    """Gamma data where the effect of x differs by group g, so x and g interact."""
+    rng = np.random.default_rng(seed)
+    x = rng.integers(0, 6, n).astype(float)
+    g = rng.choice(["a", "b", "c"], n)
+    z = rng.integers(0, 3, n).astype(float)
+    mu = np.exp(0.1 * x + 0.3 * (g == "b") + 0.4 * x * (g == "b") - 0.2 * (g == "c") + 0.1 * z)
+    y = mu * rng.gamma(4.0, 0.25, n)
+    d = pd.DataFrame({"x": x, "g": pd.Categorical(g), "z": z, "y": y, "N": 1.0, "train_test": 0})
+    return d
+
+
+def _ratebook_interaction_spec():
+    return pd.DataFrame(
+        {"feature": ["x", "g", "z"], "min": ["0", "", ""], "max": ["5", "", ""], "banding": ["1", "", ""]}
+    )
+
+
+def _ratebook_grid_rows(d):
+    """Every x level 0 to 5 with every g level, the other columns as in the first row of the data."""
+    rows = pd.concat([d.iloc[[0]]] * 18, ignore_index=True)
+    rows["x"] = np.repeat(np.arange(6.0), 3)
+    rows["g"] = pd.Categorical(np.tile(["a", "b", "c"], 6), categories=["a", "b", "c"])
+    return rows
+
+
+def test_interaction_ratebook_reproduces_the_glm_on_the_grid(tmp_path):
+    from daisy.scoring import read_ratebook, score_ratebook
+
+    d = _ratebook_interaction_data()
+    m = build_glm(d, "y", "N", "x * C(g) + z", "gamma")
+    pairs = m.interaction_pairs(d.columns)
+    assert pairs == [("x", "g")]
+    rows = _ratebook_grid_rows(d)
+    tables = tabulate_model(d, m.predict, m.features(d.columns), _ratebook_interaction_spec(), link=m.link, pairs=pairs)
+    rb = read_ratebook(write_ratebook_excel(tables, str(tmp_path / "rb.xlsx"), "t"))
+    assert [(a, b) for a, b, _ in rb.interactions] == [("x", "g")]
+    scored, _ = score_ratebook(rb, rows)
+    np.testing.assert_allclose(scored, m.predict(rows), rtol=1e-9)
+    # without the pair sheet the one-way ratebook misses the interaction
+    plain = tabulate_model(d, m.predict, m.features(d.columns), _ratebook_interaction_spec(), link=m.link)
+    rb_plain = read_ratebook(write_ratebook_excel(plain, str(tmp_path / "plain.xlsx"), "t"))
+    assert not rb_plain.interactions
+    assert not np.allclose(score_ratebook(rb_plain, rows)[0], m.predict(rows), rtol=1e-6)
+
+
+def test_ratebook_without_a_recorded_weight_basis_still_gets_metrics():
+    from daisy.scoring import Ratebook, ratebook_weight_basis, score_metrics
+
+    rng = np.random.default_rng(1)
+    n = 300
+    d = pd.DataFrame({"claim": rng.gamma(2.0, 100.0, n), "N": 1.0})
+    predictions = np.full(n, d["claim"].mean())
+    no_basis = Ratebook(100.0, {}, {}, "rb", None, "N")
+    assert ratebook_weight_basis(no_basis) == "average"
+    assert ratebook_weight_basis(Ratebook(100.0, {}, {}, "rb", "rate_weighted", "N")) == "total"
+    metrics = score_metrics(d, "claim", predictions, "N", "gamma", 1.5, weight_basis=ratebook_weight_basis(no_basis))
+    assert "PoDE" in metrics.columns and np.isfinite(metrics["PoDE"].iloc[0])
+
+
+def test_spline_scoring_outside_the_fitted_range_names_the_feature():
+    d = _ratebook_interaction_data()
+    m = build_glm(d, "y", "N", "bs(x, df=4) + C(g)", "gamma")
+    beyond = d.iloc[[0]].copy()
+    beyond["x"] = 40.0  # the fitted range is 0 to 5
+    with pytest.raises(ValueError, match=r"x: 1 rows outside the fitted range 0 to 5.*capped"):
+        m.predict(beyond)
+
+
+def test_interaction_ratebook_refuses_a_term_with_three_features():
+    d = _ratebook_interaction_data()
+    m = build_glm(d, "y", "N", "x * C(g) * z", "gamma")
+    with pytest.raises(ValueError, match="two features only"):
+        m.interaction_pairs(d.columns)
+
+
 def test_export_uses_the_chart_limits_and_specification_bins():
     from daisy.report import export_line_bar_plots
 
@@ -2781,3 +2860,748 @@ def test_chart_feature_choices_group_modelled_and_non_modelled_columns():
     assert list(choices) == ["Modelled", "Non-modelled"]
     assert choices["Modelled"] == {"age": "age"}
     assert choices["Non-modelled"] == {"brand": "brand"}
+
+
+# ---- GLM builder (formula builder and text formulas) ----
+
+def _glm_data(n=400, seed=1):
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame(
+        {
+            "claims": rng.poisson(0.3, n).astype(float),
+            "N": np.ones(n),
+            "driver age": rng.uniform(18, 80, n),
+            "vehicle_km": rng.uniform(1000, 30000, n),
+            "make": pd.Categorical(rng.choice(["a", "b", "c"], n)),
+            "region": pd.Categorical(rng.choice(["north", "south"], n)),
+        }
+    )
+
+
+# The Patsy text the builder emits for each term type and interaction operator.
+FORMULAS = [
+    "make",
+    "C(make)",
+    "bs(vehicle_km, df=4)",
+    "cr(vehicle_km, df=4)",
+    "cc(vehicle_km, df=4)",
+    "vehicle_km + I(vehicle_km ** 2)",
+    "np.log(vehicle_km)",
+    "np.sqrt(vehicle_km)",
+    "I(vehicle_km ** 2)",
+    "center(vehicle_km)",
+    "np.clip(vehicle_km, 2000, 25000)",
+    "np.maximum(vehicle_km, 2000)",
+    "np.minimum(vehicle_km, 25000)",
+    'Q("driver age")',
+    'bs(Q("driver age"), df=3)',
+    "(C(make)) : (C(region))",
+    "(C(make)) * (C(region))",
+    "(C(make)) / (C(region))",
+    "(C(make)) : (bs(vehicle_km, df=4))",
+]
+
+
+@pytest.mark.parametrize("formula", FORMULAS)
+def test_builder_formula_terms_fit(formula):
+    d = _glm_data()
+    model = build_glm(d, "claims", "N", f"C(region) + {formula}", objective="poisson")
+    assert np.isfinite(model.fit.deviance)
+
+
+@pytest.mark.parametrize("formula", ["0 + make", "0 + C(make) + vehicle_km"])
+def test_no_intercept_prefix_fits(formula):
+    d = _glm_data()
+    model = build_glm(d, "claims", "N", formula, objective="poisson")
+    assert "(Intercept)" not in list(model.fit.columns)
+
+
+def test_term_importance_lists_an_interaction_as_its_own_term():
+    d = _glm_data()
+    model = build_glm(d, "claims", "N", "C(region) + C(make) + C(make):C(region)", objective="poisson")
+    imp = model.term_importance(d.iloc[model.pred_rows])
+    assert any(":" in term for term in imp.index)
+    assert len(imp) == len(model.design.terms)
+    assert list(imp.values) == sorted(imp.values, reverse=True)
+    # the interaction is not counted again inside the main-effect rows: each term's own mean |contribution| x 100
+    tc = model.term_contributions(d.iloc[model.pred_rows])
+    assert np.isclose(imp.iloc[0], (tc.abs().mean() * 100).max())
+
+
+# The Patsy the builder writes for a categorical term with selected levels.
+CATEGORICAL_FORMULAS = [
+    "C(np.where(np.isin(make, ['a', 'c']), make, '(other)'), Treatment('a'))",  # selected levels
+]
+
+
+@pytest.mark.parametrize("formula", CATEGORICAL_FORMULAS)
+def test_builder_categorical_reference_and_levels_fit_and_predict(formula):
+    d = _glm_data()
+    model = build_glm(d, "claims", "N", formula, objective="poisson")
+    assert np.isfinite(model.fit.deviance)
+    new = d.iloc[:50]
+    assert np.isfinite(model.predict(new)).all()
+
+
+def test_selected_levels_give_each_selected_level_its_own_coefficient():
+    d = _glm_data()
+    formula = "C(np.where(np.isin(make, ['a', 'c']), make, '(other)'), Treatment('a'))"
+    model = build_glm(d, "claims", "N", formula, objective="poisson")
+    # a is the baseline; c has its own coefficient; b (not selected) is grouped with the other levels
+    terms = [name.rsplit("[T.", 1)[1].rstrip("]") for name in model.fit.columns if "[T." in name]
+    assert terms == ["(other)", "c"]
+
+
+BUILT_FORMULA = (
+    "# a comment\n"
+    "I(np.clip(vehicle_km, 2000, 25000)) +\n"
+    "C(np.where(np.isin(make, ['a', 'c']), make, '(other)'), Treatment('a')) +\n"
+    "bs(Q('driver age'), df=3)"
+)
+
+
+def test_formula_terms_split_at_top_level_plus_only():
+    from daisy.glm import formula_terms
+
+    terms = formula_terms(BUILT_FORMULA)
+    assert terms == [
+        "I(np.clip(vehicle_km, 2000, 25000))",
+        "C(np.where(np.isin(make, ['a', 'c']), make, '(other)'), Treatment('a'))",
+        "bs(Q('driver age'), df=3)",
+    ]
+
+
+def test_formula_text_round_trip_gives_the_same_formula():
+    from daisy.glm import formula_from_import, formula_terms, formula_to_text
+
+    exported = formula_to_text(BUILT_FORMULA)
+    assert exported.splitlines()[0].endswith(" +")
+    assert len(exported.splitlines()) == 3
+    assert formula_terms(formula_from_import(exported)) == formula_terms(BUILT_FORMULA)
+
+
+def test_text_formula_import_keeps_terms_and_drops_comments():
+    from daisy.glm import formula_from_import, formula_terms
+
+    assert formula_terms(formula_from_import(BUILT_FORMULA)) == formula_terms(BUILT_FORMULA)
+
+
+def test_one_term_per_line_without_plus_signs_is_read():
+    from daisy.glm import formula_terms
+
+    assert formula_terms("I(np.clip(driver_age, 18, 75))\nC(policy_type)\nbs(year, df=5)\n") == [
+        "I(np.clip(driver_age, 18, 75))",
+        "C(policy_type)",
+        "bs(year, df=5)",
+    ]
+
+
+def test_empty_import_is_rejected():
+    from daisy.glm import formula_from_import
+
+    with pytest.raises(ValueError):
+        formula_from_import("# only a comment\n\n")
+
+
+# ---- Overlays: overlays_valid specification column ----
+
+def test_template_has_overlays_valid_next_to_modelling_valid():
+    template = specification_template(pd.DataFrame({"age": [1], "train_test": ["train"]}), "feature")
+    columns = list(template.columns)
+    assert columns.index("overlays_valid") == columns.index("modelling_valid") + 1
+    assert template.loc[template["feature"] == "age", "overlays_valid"].tolist() == ["feature"]
+    assert template.loc[template["feature"] == "train_test", "overlays_valid"].tolist() == [""]
+
+
+def test_missing_column_is_copied_from_modelling_valid():
+    spec = pd.DataFrame({"feature": ["a", "b"], "modelling_valid": ["feature", ""], "min": "", "max": "",
+                         "base_level": "", "interaction_grouping": ""})
+    out = ensure_overlays_valid(spec)
+    assert list(out.columns).index("overlays_valid") == list(out.columns).index("modelling_valid") + 1
+    assert out["overlays_valid"].tolist() == ["feature", ""]
+
+
+def test_overlays_valid_features_only_lists_marked_rows():
+    spec = pd.DataFrame({"feature": ["a", "b", "c"], "overlays_valid": ["feature", "", " Feature "]})
+    assert overlays_valid_features(spec) == {"a", "c"}
+
+
+def test_overlays_valid_features_empty_without_column():
+    assert overlays_valid_features(pd.DataFrame({"feature": ["a"]})) == set()
+
+
+def test_loaded_feature_spec_gets_overlays_valid(tmp_path):
+    path = tmp_path / "spec.csv"
+    pd.DataFrame({"feature": ["a"], "base_level": [""], "min": [""], "max": [""], "interaction_grouping": [""],
+                  "modelling_valid": ["feature"]}).to_csv(path, index=False)
+    loaded = load_specification(None, str(path), "feature")
+    assert loaded["overlays_valid"].tolist() == ["feature"]
+
+
+def test_bundled_spec_marks_same_features_as_modelling_valid():
+    from daisy.data import DATA_DIR
+
+    spec = pd.read_csv(DATA_DIR / "insurance_feature_spec.csv", dtype=str, keep_default_na=False)
+    assert (spec["overlays_valid"] == spec["modelling_valid"]).all()
+
+
+# ---- GBM hyperparameter tuning ----
+
+def _tuning_data(n=600, seed=0):
+    rng = np.random.default_rng(seed)
+    x1 = rng.uniform(0, 10, n)
+    x2 = rng.integers(0, 4, n).astype(float)
+    mu = np.exp(-2 + 0.1 * x1 + 0.3 * x2)
+    y = rng.poisson(mu).astype(float)
+    tt = (rng.random(n) < 0.25).astype(int)
+    return pd.DataFrame({"y": y, "N": np.ones(n), "x1": x1, "x2": x2, "train_test": tt})
+
+
+def test_validation_split_leaves_out_test_rows_and_is_seeded():
+    d = _tuning_data()
+    first = validation_split(d, seed=3, holdout=0.2)
+    again = validation_split(d, seed=3, holdout=0.2)
+    assert len(first) == int((d["train_test"] == 0).sum())
+    assert first["train_test"].isin([0, 1]).all()
+    assert first["train_test"].equals(again["train_test"])
+    assert 0 < first["train_test"].mean() < 0.4
+
+
+def test_validation_split_rejects_bad_share_and_no_training_rows():
+    d = _tuning_data()
+    with pytest.raises(ValueError):
+        validation_split(d, seed=1, holdout=1.5)
+    with pytest.raises(ValueError):
+        validation_split(d.assign(train_test=1), seed=1, holdout=0.2)
+
+
+def test_cv_splits_cover_each_training_row_once_and_leave_out_test_rows():
+    d = _tuning_data()
+    splits = cv_splits(d, seed=4, folds=3)
+    assert len(splits) == 3
+    train_rows = int((d["train_test"] == 0).sum())
+    held = [int(s["train_test"].sum()) for s in splits]
+    assert sum(held) == train_rows  # every training row is validated in exactly one fold
+    for s in splits:
+        assert len(s) == train_rows  # test rows are dropped from every fold
+        assert 0 < s["train_test"].sum() < len(s)
+    again = cv_splits(d, seed=4, folds=3)
+    assert all(a["train_test"].equals(b["train_test"]) for a, b in zip(splits, again))
+
+
+def test_cv_splits_reject_too_few_folds_or_rows():
+    d = _tuning_data()
+    with pytest.raises(ValueError):
+        cv_splits(d, seed=1, folds=1)
+    with pytest.raises(ValueError):
+        cv_splits(d.assign(train_test=1), seed=1, folds=3)
+
+
+def test_cv_splits_grouped_keeps_each_group_in_one_fold():
+    d = _tuning_data(n=600)
+    d["policy"] = np.arange(len(d)) // 3  # three rows per policy
+    splits = cv_splits(d, seed=5, folds=4, method="group", column="policy")
+    train = d[d["train_test"] == 0]
+    for policy, rows in train.groupby("policy"):
+        in_fold = [int(s.loc[s["policy"] == policy, "train_test"].iloc[0]) for s in splits if (s["policy"] == policy).any()]
+        assert sum(in_fold) == 1, policy  # exactly one fold holds this policy out
+    held = [int(s["train_test"].sum()) for s in splits]
+    assert sum(held) == int((d["train_test"] == 0).sum())
+    assert all(h > 0 for h in held)
+    again = cv_splits(d, seed=5, folds=4, method="group", column="policy")
+    assert all(a["train_test"].equals(b["train_test"]) for a, b in zip(splits, again))
+
+
+def test_cv_splits_grouped_rejects_missing_column_and_too_few_groups():
+    d = _tuning_data(n=600)
+    with pytest.raises(ValueError, match="no column"):
+        cv_splits(d, seed=1, folds=3, method="group", column="nope")
+    d["policy"] = 0
+    with pytest.raises(ValueError, match="groups"):
+        cv_splits(d, seed=1, folds=3, method="group", column="policy")
+
+
+def test_cv_splits_stratified_balances_the_response_across_folds():
+    d = _tuning_data(n=900)
+    d["claim"] = (np.random.default_rng(3).random(len(d)) < 0.08).astype(float)  # rare claims
+    splits = cv_splits(d, seed=6, folds=5, method="stratified", response="claim")
+    counts = [int(s.loc[s["train_test"] == 1, "claim"].sum()) for s in splits]
+    assert max(counts) - min(counts) <= 2  # each stratum is dealt out evenly across the folds
+    rates = [s.loc[s["train_test"] == 1, "claim"].mean() for s in splits]
+    assert max(rates) - min(rates) < 0.03
+
+
+def test_cv_splits_time_blocks_hold_contiguous_periods():
+    d = _tuning_data(n=600)
+    d["accident_date"] = pd.Timestamp("2020-01-01") + pd.to_timedelta(np.random.default_rng(4).permutation(600), unit="D")
+    splits = cv_splits(d, seed=1, folds=4, method="time", column="accident_date")
+    spans = []
+    for s in splits:  # cv_splits returns the training rows with a fresh index, so line them up by position
+        held = s.loc[s["train_test"] == 1, "accident_date"]
+        spans.append((held.min(), held.max()))
+    for (_, hi), (lo, _) in zip(spans, spans[1:]):
+        assert hi <= lo  # each fold is a period that ends before the next one starts
+
+
+def test_cv_splits_column_uses_each_value_as_a_fold():
+    d = _tuning_data(n=600)
+    d["fold"] = np.arange(len(d)) % 3
+    splits = cv_splits(d, seed=1, folds=9, method="column", column="fold")  # folds is ignored
+    assert len(splits) == 3
+    for k, s in enumerate(splits):
+        assert set(s.loc[s["train_test"] == 1, "fold"]) == {k}
+
+
+def test_cv_splits_column_rejects_one_value_and_too_many_values():
+    d = _tuning_data(n=600)
+    d["fold"] = 0
+    with pytest.raises(ValueError, match="at least 2"):
+        cv_splits(d, seed=1, folds=3, method="column", column="fold")
+    d["fold"] = np.arange(len(d))
+    with pytest.raises(ValueError, match="at most"):
+        cv_splits(d, seed=1, folds=3, method="column", column="fold")
+
+
+def test_cv_splits_reject_unknown_method_and_missing_response():
+    d = _tuning_data()
+    with pytest.raises(ValueError, match="fold assignment"):
+        cv_splits(d, seed=1, folds=3, method="nonsense")
+    with pytest.raises(ValueError, match="response"):
+        cv_splits(d, seed=1, folds=3, method="stratified")
+
+
+def test_tune_gbm_runs_with_each_fold_method():
+    d = _tuning_data(n=600)
+    d["fold"] = np.arange(len(d)) % 3
+    d["when"] = np.arange(len(d)).astype(float)
+    for method, column in [("random", None), ("stratified", None), ("time", "when"), ("column", "fold")]:
+        result = tune_gbm(
+            d, "y", "N", ["x1", "x2"], BASELINE, n_trials=2, seed=1, fold_by=method, fold_column=column,
+            save_dir=None,
+        )
+        assert result.best_value <= result.baseline_value, method
+
+
+def test_tune_gbm_holdout_split_scores_the_single_validation_share():
+    from daisy.gbm import build_gbm
+
+    d = _tuning_data()
+    result = tune_gbm(d, "y", "N", ["x1", "x2"], BASELINE, n_trials=2, seed=2, split="holdout", holdout=0.2, save_dir=None)
+    split = validation_split(d, seed=2, holdout=0.2)
+    assert result.validation_rows == int(split["train_test"].sum())
+    model = build_gbm(split, "y", "N", ["x1", "x2"], BASELINE, shap_sample="No")
+    assert result.baseline_value == pytest.approx(_validation_loss(model))
+
+
+def test_tune_gbm_rejects_unknown_validation_method():
+    with pytest.raises(ValueError, match="validation method"):
+        tune_gbm(_tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=2, split="loo", save_dir=None)
+
+
+def test_tune_gbm_with_cross_validation_scores_by_mean_fold_loss():
+    d = _tuning_data()
+    baseline = dict(BASELINE)
+    result = tune_gbm(d, "y", "N", ["x1", "x2"], baseline, n_trials=3, seed=2, folds=3, save_dir=None)
+    assert result.n_trials == 3
+    assert result.best_value <= result.baseline_value
+    assert result.validation_rows > 0 and result.training_rows > 0
+    # the score of the starting settings is the mean of its fold losses, rebuilt here from the same folds
+    from daisy.gbm import build_gbm
+
+    losses = []
+    for split in cv_splits(d, seed=2, folds=3):
+        model = build_gbm(split, "y", "N", ["x1", "x2"], baseline, shap_sample="No")
+        losses.append(_validation_loss(model))
+    assert result.baseline_value == pytest.approx(float(np.mean(losses)))
+
+
+def test_tune_gbm_returns_settings_in_range_and_no_worse_than_baseline():
+    d = _tuning_data()
+    baseline = {
+        "objective": "poisson",
+        "num_iterations": 200,
+        "early_stopping_round": 20,
+        "learning_rate": 0.1,
+        "num_leaves": 5,
+        "min_data_in_leaf": 20,
+        "bagging_fraction": 0.75,
+        "feature_fraction": 1.0,
+        "lambda_l1": 0.0,
+        "lambda_l2": 0.0,
+    }
+    result = tune_gbm(d, "y", "N", ["x1", "x2"], baseline, n_trials=4, seed=1, holdout=0.2)
+    assert result.n_trials == 4
+    assert len(result.trials) == 4
+    assert result.best_value <= result.baseline_value
+    for name, (kind, low, high, _) in SEARCH_SPACE.items():
+        value = result.best_params[name]
+        if kind == "choice":
+            assert value in low, name
+            continue
+        assert low <= value <= high, name
+        assert isinstance(value, int) == (kind == "int"), name
+    # the searched trials respect the leaf cap; trial 1 is the starting settings, which are kept as given
+    searched = result.trials.iloc[1:]
+    capped = searched[searched["max_depth"] != -1]
+    assert (capped["num_leaves"] <= 2 ** capped["max_depth"]).all()
+    assert result.validation_rows > 0 and result.training_rows > 0
+
+
+def _bundle(path):
+    """(record, trials csv text, plot html) from a saved tuning zip."""
+    import json
+    import zipfile
+
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        assert names == {"best_params.json", "trials.csv", "validation_loss.html"}, names
+        record = json.loads(z.read("best_params.json").decode("utf-8"))
+        return record, z.read("trials.csv").decode("utf-8"), z.read("validation_loss.html").decode("utf-8")
+
+
+BASELINE = {
+    "objective": "poisson",
+    "num_iterations": 200,
+    "early_stopping_round": 20,
+    "learning_rate": 0.1,
+    "num_leaves": 5,
+    "min_data_in_leaf": 20,
+    "bagging_fraction": 0.75,
+    "feature_fraction": 1.0,
+    "lambda_l1": 0.0,
+    "lambda_l2": 0.0,
+    "max_depth": -1,
+}
+
+
+def test_random_search_and_custom_ranges_are_respected(tmp_path):
+    from daisy.tuning import resolve_space
+
+    d = _tuning_data()
+    ranges = {"learning_rate": (0.05, 0.1), "num_leaves": (4, 8), "max_depth": [3, 4]}
+    result = tune_gbm(d, "y", "N", ["x1", "x2"], BASELINE, n_trials=4, seed=2, method="random", ranges=ranges,
+                      save_dir=tmp_path)
+    assert result.method == "random" and result.stop_reason == "finished"
+    assert 0.05 <= result.best_params["learning_rate"] <= 0.1
+    assert result.best_params["max_depth"] in (3, 4, -1) or result.best_params["max_depth"] == BASELINE["max_depth"]
+    space = resolve_space(ranges)
+    assert space["num_leaves"][1:3] == (4, 8)
+    record, _, _ = _bundle(result.saved_to)
+    assert record["stop_reason"] == "finished" and record["best_params"]
+
+
+def test_bad_ranges_are_rejected():
+    from daisy.tuning import resolve_space
+
+    with pytest.raises(ValueError):
+        resolve_space({"learning_rate": (0.2, 0.1)})
+    with pytest.raises(ValueError):
+        resolve_space({"bagging_fraction": (0.5, 1.5)})
+    with pytest.raises(ValueError):
+        resolve_space({"not_a_setting": (1, 2)})
+    with pytest.raises(ValueError):
+        resolve_space({"max_depth": []})
+
+
+def test_timeout_stops_the_search_and_saves_the_best(tmp_path):
+    d = _tuning_data(n=3000)
+    result = tune_gbm(d, "y", "N", ["x1", "x2"], BASELINE, n_trials=500, seed=1, timeout=0.5, save_dir=tmp_path)
+    assert result.stop_reason == "timeout"
+    assert result.n_trials < 500
+    record, _, _ = _bundle(result.saved_to)
+    assert record["stop_reason"] == "timeout"
+    assert record["best_params"] == result.best_params
+
+
+def test_crash_keeps_the_best_so_far_and_saves_it(tmp_path, monkeypatch):
+    import daisy.tuning as tuning
+
+    calls = {"n": 0}
+    real = tuning.build_gbm
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] >= 3:
+            raise KeyError("simulated crash")  # not a caught trial error, so the search itself stops
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tuning, "build_gbm", flaky)
+    # holdout split: the crash is counted in build_gbm calls, so one build per trial keeps the crash after a finished trial
+    result = tune_gbm(
+        _tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=10, seed=1, split="holdout", save_dir=tmp_path
+    )
+    assert result.stop_reason == "error"
+    assert "simulated crash" in result.error
+    assert result.best_params
+    record, _, _ = _bundle(result.saved_to)
+    assert record["stop_reason"] == "error" and record["best_params"] == result.best_params
+
+
+def test_no_save_when_save_dir_is_none(tmp_path):
+    result = tune_gbm(_tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=2, seed=1, save_dir=None)
+    assert result.saved_to is None
+
+
+def test_read_best_parameters_from_json_zip_and_plain_settings(tmp_path):
+    import json
+    import zipfile
+
+    from daisy.tuning import read_best_parameters
+
+    best = {"learning_rate": 0.03, "num_leaves": 12, "max_depth": 4}
+    record = {"stop_reason": "finished", "best_params": best}
+
+    as_json = tmp_path / "best.json"
+    as_json.write_text(json.dumps(record), encoding="utf-8")
+    assert read_best_parameters(as_json) == best
+
+    as_zip = tmp_path / "run.zip"
+    with zipfile.ZipFile(as_zip, "w") as z:
+        z.writestr("best_params.json", json.dumps(record))
+    assert read_best_parameters(as_zip) == best
+
+    plain = tmp_path / "plain.json"
+    plain.write_text(json.dumps(best), encoding="utf-8")
+    assert read_best_parameters(plain) == best
+
+
+def test_read_best_parameters_rejects_files_without_settings(tmp_path):
+    import json
+    import zipfile
+
+    from daisy.tuning import read_best_parameters
+
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps({"best_params": {}}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        read_best_parameters(empty)
+
+    no_json = tmp_path / "other.zip"
+    with zipfile.ZipFile(no_json, "w") as z:
+        z.writestr("trials.csv", "trial\n1\n")
+    with pytest.raises(ValueError):
+        read_best_parameters(no_json)
+
+
+def test_stop_request_saves_the_best_so_far(tmp_path):
+    from daisy.tuning import request_stop
+
+    run_id = "test-stop-run"
+
+    def stop_after_two(count):
+        if count >= 2:
+            request_stop(run_id)
+
+    result = tune_gbm(_tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=50, seed=1, save_dir=tmp_path,
+                      on_trial=stop_after_two, run_id=run_id)
+    assert result.stop_reason == "cancelled"
+    assert result.n_trials < 50
+    assert result.best_params
+    record, _, _ = _bundle(result.saved_to)
+    assert record["stop_reason"] == "cancelled"
+    assert not list(tmp_path.glob("*_checkpoint.json"))
+
+
+def test_keyboard_interrupt_saves_the_best_so_far(tmp_path, monkeypatch):
+    import daisy.tuning as tuning
+
+    calls = {"n": 0}
+    real = tuning.build_gbm
+
+    def interrupted(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] >= 3:
+            raise KeyboardInterrupt
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tuning, "build_gbm", interrupted)
+    result = tune_gbm(
+        _tuning_data(), "y", "N", ["x1", "x2"], BASELINE, n_trials=10, seed=1, split="holdout", save_dir=tmp_path
+    )
+    assert result.stop_reason == "interrupted"
+    record, _, _ = _bundle(result.saved_to)
+    assert record["best_params"] == result.best_params
+
+
+def test_stop_all_runs_with_nothing_running_returns_zero():
+    from daisy.tuning import stop_all_runs
+
+    assert stop_all_runs(wait=0.1) == 0
+
+
+# ---- GBM feature interactions (SHAP interaction matrix, top pairs and heatmap) ----
+
+
+def _interaction_data(n=3000, seed=3):
+    rng = np.random.default_rng(seed)
+    d = pd.DataFrame(
+        {
+            "x1": rng.uniform(0, 10, n),
+            "x2": rng.uniform(0, 10, n),
+            "x3": rng.uniform(0, 10, n),
+            "g": rng.choice(["a", "b"], n),
+        }
+    )
+    mu = np.exp(-2 + 0.3 * d.x1 + 0.2 * d.x2 + 1.0 * ((d.x1 > 5) & (d.x2 > 5)))
+    d["y"] = rng.poisson(mu)
+    d["train_test"] = np.where(rng.uniform(size=n) < 0.2, 1, 0)
+    return d
+
+
+def test_interaction_matrix_finds_the_built_in_pair_and_top_table_ranks_it():
+    from daisy.gbm import shap_interaction_matrix, top_interactions
+
+    d = _interaction_data()
+    model = build_gbm(
+        d, "y", "N", ["x1", "x2", "x3", "g"], {"objective": "poisson", "num_iterations": 200}, shap_sample="No", num_threads=1
+    )
+    matrix = shap_interaction_matrix(model, d)
+    assert list(matrix.index) == list(matrix.columns) == ["x1", "x2", "x3", "g"]
+    assert np.isnan(matrix.loc["x1", "x1"])
+    assert matrix.loc["x1", "x2"] == pytest.approx(matrix.loc["x2", "x1"])
+    top = top_interactions(matrix, 3)
+    assert {top.loc[0, "Feature 1"], top.loc[0, "Feature 2"]} == {"x1", "x2"}
+    assert top["Share of total"].sum() <= 1 + 1e-9
+    assert list(top.columns) == ["Feature 1", "Feature 2", "Mean |interaction|", "Share of total"]
+
+
+def test_interaction_matrix_uses_only_the_masked_rows_and_is_blank_without_rows():
+    from daisy.gbm import shap_interaction_matrix
+
+    d = _interaction_data(n=400)
+    model = build_gbm(
+        d, "y", "N", ["x1", "x2", "x3", "g"], {"objective": "poisson", "num_iterations": 20}, shap_sample="No", num_threads=1
+    )
+    masked = shap_interaction_matrix(model, d, rows_mask=np.arange(len(d)) < 50, max_rows=20)
+    assert masked.shape == (4, 4) and np.isfinite(masked.loc["x1", "x2"])
+    none = shap_interaction_matrix(model, d, rows_mask=np.zeros(len(d), dtype=bool))
+    assert none.isna().all().all()
+
+
+def test_top_interactions_is_empty_for_a_single_feature():
+    from daisy.gbm import top_interactions
+
+    single = pd.DataFrame([[np.nan]], index=["x1"], columns=["x1"])
+    top = top_interactions(single)
+    assert top.empty
+    assert list(top.columns) == ["Feature 1", "Feature 2", "Mean |interaction|", "Share of total"]
+
+
+def test_interaction_heatmap_uses_labels_and_a_blank_diagonal():
+    from daisy.charts import interaction_heatmap_figure
+
+    matrix = pd.DataFrame([[np.nan, 0.5], [0.5, np.nan]], index=["x1", "x2"], columns=["x1", "x2"])
+    fig = interaction_heatmap_figure(matrix, {"x1": "Driver age"})
+    heat = fig.data[0]
+    assert list(heat.x) == ["Driver age", "x2"]
+    assert np.isnan(heat.z[0][0]) and heat.z[0][1] == 0.5
+
+
+# ---- Loading a saved GBM model bundle back onto the GBM tab ----
+
+
+def test_saved_gbm_bundle_reloads_and_matches_the_same_data_settings(tmp_path):
+    import zipfile
+
+    from daisy.app import gbm_bundle_problem
+    from daisy.scoring import read_gbm_pickle
+
+    d = _interaction_data(n=600)
+    model = build_gbm(
+        d, "y", "N", ["x1", "x2", "x3"], {"objective": "poisson", "num_iterations": 20}, shap_sample="10k", num_threads=1
+    )
+    bundle = tmp_path / "bundle.zip"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        archive.writestr("model.pkl", pickle.dumps(model))
+    loaded = read_gbm_pickle(bundle)
+    assert len(loaded.pred_rows) == len(d)
+    assert loaded.SHAP is not None
+    assert gbm_bundle_problem(loaded, d, "y", "N") is None
+
+
+def test_gbm_bundle_is_refused_when_data_or_settings_differ():
+    from daisy.app import gbm_bundle_problem
+
+    d = _interaction_data(n=600)
+    model = build_gbm(d, "y", "N", ["x1", "x2"], {"objective": "poisson", "num_iterations": 5}, shap_sample="No", num_threads=1)
+    assert "rows" in gbm_bundle_problem(model, d.iloc[:100], "y", "N")
+    assert "missing model features" in gbm_bundle_problem(model, d.drop(columns=["x1"]), "y", "N")
+    assert "response" in gbm_bundle_problem(model, d, "x3", "N")
+    assert "weight" in gbm_bundle_problem(model, d.assign(w=1.0), "y", "w")
+    assert "not a Daisy GBM" in gbm_bundle_problem(object(), d, "y", "N")
+
+
+def test_gamma_rows_without_positive_response_counts_what_build_gbm_refuses():
+    from daisy.gbm import gamma_rows_without_positive_response
+
+    d = pd.DataFrame(
+        {"y": [1.0, 0.0, -2.0, np.nan, 3.0], "w": [1.0, 1.0, 1.0, 1.0, 0.0], "train_test": [0, 0, 1, 0, 1]}
+    )
+    # the zero-weight row is counted too, as build_gbm counts the rows it leaves out (bad response or weight)
+    assert gamma_rows_without_positive_response(d, "y", "w", "gamma") == (4, 5)
+    assert gamma_rows_without_positive_response(d, "y", "N", "gamma") == (3, 5)
+    assert gamma_rows_without_positive_response(d, "y", "w", "poisson") is None
+    clean = d.assign(y=[1.0, 2.0, 3.0, 4.0, 5.0], w=1.0)
+    assert gamma_rows_without_positive_response(clean, "y", "w", "gamma") is None
+
+
+def test_shap_beeswarm_orders_features_by_importance_and_skips_masked_rows():
+    from daisy import charts
+
+    rng = np.random.default_rng(3)
+    n = 60
+    d = pd.DataFrame({"big": rng.normal(size=n), "small": rng.normal(size=n), "cat": rng.choice(["a", "b"], n)})
+    shap = pd.DataFrame(
+        {
+            "lgbm_SHAP_big": d["big"].to_numpy() * 2.0,
+            "lgbm_SHAP_small": d["small"].to_numpy() * 0.1,
+            "lgbm_SHAP_cat": np.where(d["cat"] == "a", 0.01, -0.01),
+        }
+    )
+    model = SimpleNamespace(features=["big", "small", "cat"], SHAP=shap, SHAP_rows=np.arange(n))
+    mask = np.ones(n, bool)
+    mask[:10] = False
+    fig = charts.shap_beeswarm_figure(d, model, mask, max_features=2, labels={"big": "Big feature"})
+    trace = fig.data[0]
+    assert len(trace.x) == 2 * (n - 10)  # two features shown, masked rows left out
+    assert list(fig.layout.yaxis.ticktext) == ["Big feature", "small"]  # the most important feature is on top
+    assert fig.layout.yaxis.tickvals[0] > fig.layout.yaxis.tickvals[1]
+    empty = charts.shap_beeswarm_figure(d, model, np.zeros(n, bool))
+    assert len(empty.data) == 0
+
+
+def test_overlay_levels_tags_and_rule_all_come_from_interval_percents():
+    from daisy import overlay
+
+    assert overlay.TAGS == tuple(str(p) for p in overlay.INTERVAL_PERCENTS)
+    assert list(overlay.LEVELS) == [f"{p}%" for p in overlay.INTERVAL_PERCENTS]
+    assert overlay.WIDEST_TAG == overlay.TAGS[-1] and overlay.NARROWER_TAGS == overlay.TAGS[:-1]
+    for p, (low, high) in zip(overlay.INTERVAL_PERCENTS, overlay.LEVELS.values()):
+        assert (low, high) == ((100 - p) / 2, 100 - (100 - p) / 2)
+    assert f"{overlay.WIDEST_TAG}% range" in overlay.RULE
+    assert overlay.range_label("90") == "90% range"
+
+
+def test_overlay_ranges_can_be_set_per_calculation_and_are_validated():
+    from daisy import overlay
+
+    assert overlay.check_interval_percents((60, 90, 95)) is None
+    assert "three" in overlay.check_interval_percents((60, 90))
+    assert "rise" in overlay.check_interval_percents((90, 60, 95))
+    assert "50%" in overlay.check_interval_percents((40, 90, 95))
+    assert "numbers" in overlay.check_interval_percents((None, 90, 95))
+    assert overlay.interval_tags((60, 90, 95)) == ("60", "90", "95")
+    assert overlay.interval_levels((60, 90, 95))["60%"] == (20.0, 80.0)
+    rule = overlay.interval_rule((60, 90, 95))
+    assert "95% range lies entirely" in rule and "90% or 60% range" in rule
+
+    rng = np.random.default_rng(4)
+    keys = np.repeat([0.0, 1.0], 300)
+    expected = np.ones(600)
+    actual = rng.poisson(np.where(keys == 0, 1.0, 1.5)).astype(float)
+    table = overlay.band_table(actual, expected, keys)
+    intervals = overlay.bootstrap_intervals(actual, expected, keys, samples=300, percents=(60, 90, 95))
+    assert {"lo60", "hi60", "lo90", "lo95"} <= set(intervals.columns)
+    out = overlay.suggest(table, intervals, percents=(60, 90, 95))
+    assert set(out["status"]) <= {"Adjust", "Review", "Keep at 1"}
+    assert out.loc[1.0, "status"] == "Adjust"  # A/E 1.5 is outside its widest (95%) range
