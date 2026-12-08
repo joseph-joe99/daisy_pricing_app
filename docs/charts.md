@@ -13,10 +13,12 @@ The Charts tab explores a response, KPI or model by band of any feature.
 - **Bins** splits the feature into that many equal bins from Min to Max, for example 4 bins from 0 to 20 are
   [0,5), [5,10), [10,15), [15,Inf). Bins and Banding are alternatives: clear Banding (or set it to 0) to use bins.
 - **Monotonicity** (None, Increasing, Decreasing) is the constraint a GBM built from now on gets for the feature.
-  The saved constraint is shown above the Banding box.
+  The Monotonicity box is set from the feature specification, and Update specification saves it there.
 - **Update specification** saves the feature's banding, min, max, bins and monotonicity to the feature
   specification (see [specifications](specifications.md)).
 - The **bars** show each band's share of the total weight, labelled "Prop. of" the weight name.
+
+![1-way line and bar chart with a GLM and GBM prediction added](images/charts_1way.jpg)
 
 ## Other sections
 

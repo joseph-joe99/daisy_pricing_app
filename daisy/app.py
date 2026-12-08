@@ -823,7 +823,6 @@ def make_app(
             ui.nav_panel(
                 "1-way line and bar",
                 ui.output_ui("chart_model_selector"),
-                ui.output_ui("x_monotone_label"),  # the feature's monotonicity, just above Banding
                 # Enter in the Banding / Min / Max / Bins boxes moves focus out, which applies the value
                 ui.tags.script(
                     "(function(){var ids={x_banding:1,x_min:1,x_max:1,x_bins:1};"
@@ -2418,15 +2417,6 @@ def make_app(
             applied = feature_treatment_spec(feat_df, feature) or {} if feature else {}
             minimum, maximum = spec_chart_limits(feat_df, feature) if feature else (None, None)
             return (own_banding or "0"), minimum, maximum, applied.get("bins")
-
-        @render.ui
-        def x_monotone_label():
-            """Monotonicity of the chosen Charts feature."""
-            spec_version()
-            f = input.x_feature()
-            req(f)
-            mono = feature_monotonicity(feat_df, f) or "none"
-            return ui.div(f"Monotonicity: {mono}", class_="text-end text-muted small")
 
         @render.ui
         def x_spec_note():
