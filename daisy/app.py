@@ -11,6 +11,7 @@ import uuid
 import os
 import re
 import subprocess
+import traceback
 from itertools import combinations
 import io
 import json
@@ -72,7 +73,12 @@ from .scoring import (
     model_objective,
     read_gbm_pickle,
     ratebook_weight_basis,
+    ExternalModel,
+    base_for_rows,
+    model_feature_names,
+    read_external_model,
     read_ratebook,
+    score_external_model,
     score_metrics,
     score_ratebook,
     scored_frame,
@@ -404,6 +410,21 @@ NOT_NON_MODELLED = ("train_test",)  # left out of the Non-modelled features too 
 TWO_WAY_FEATURES = 5  # default number of top features whose pairs get a two-way SHAP and ALE view in the report
 
 
+def _detected_features(names: list[str], columns: list[str], where: str, warn: bool = True) -> list[str]:
+    """The feature names a model stores, kept when they are columns of the data (all of them when no columns are
+    known yet). Names that are not columns of the data are reported, so the user can pick the columns instead."""
+    if not names:
+        return []
+    missing = [name for name in names if columns and name not in columns]
+    if missing and warn:
+        ui.notification_show(
+            f"{where}: the model's features {', '.join(missing[:5])} are not columns of the data, so pick the columns yourself.",
+            type="warning",
+            duration=10,
+        )
+    return [name for name in names if not columns or name in columns]
+
+
 def scoring_model_features(
     loaded: dict,
     data: pd.DataFrame,
@@ -414,6 +435,8 @@ def scoring_model_features(
     model = loaded["model"]
     if loaded["kind"] == "ratebook":
         return list(model.features)
+    if loaded["kind"] == "external":
+        return list(loaded["features"])
     if loaded["kind"] == "glm":
         return _ranked_features(reference, model, "glm", list(model.features(data.columns)))
     return _ranked_features(reference, model, "gbm", list(model.features))
@@ -427,6 +450,8 @@ def _ranked_features(
 ) -> list[str]:
     """``features`` in the order of the model's feature importance, most important first. Features the importance
     does not list keep their order at the end. The importance of each model is worked out once."""
+    if family == "external":  # no importance is known for a model built outside Daisy: keep the order it was given
+        return list(features)
     cached = _RANKING.get(id(model))
     if cached is None or cached[0] is not model:
         try:
@@ -1432,6 +1457,7 @@ def make_app(
                     class_="d-flex gap-2 mb-2",
                 ),
                 ui.output_text("overlay_data_status"),
+                ui.output_ui("overlay_data_columns"),
                 ui.input_text(
                     "overlay_test_path",
                     "Path to cleaned CSV (Out-of-sample test data)",
@@ -1445,10 +1471,54 @@ def make_app(
                 ui.output_text("overlay_test_status"),
                 ui.hr(),
                 ui.h6("2. Read Model"),
+                ui.input_radio_buttons(
+                    "overlay_file_kind",
+                    "File type",
+                    {
+                        "daisy": "GBM model.pkl, Model bundle (.zip) or GLM ratebook (.xlsx)",
+                        "external": "External model (.pkl) built outside Daisy",
+                    },
+                    selected="daisy",
+                ),
                 ui.input_file(
                     "overlay_model_file",
-                    "GBM model.pkl (or Model bundle .zip) or GLM ratebook (.xlsx)",
+                    "Model file",
                     accept=[".pkl", ".pickle", ".zip", ".xlsx"],
+                ),
+                ui.panel_conditional(
+                    "input.overlay_file_kind == 'external'",
+                    ui.p(
+                        "Set these before reading in the file. Its predict(DataFrame) is called on the chosen columns.",
+                        class_="text-muted small",
+                    ),
+                    ui.input_selectize(
+                        "overlay_ext_features",
+                        "Feature columns the model was fitted on",
+                        choices=[c for c in all_cols if c not in NOT_NON_MODELLED],
+                        multiple=True,
+                    ),
+                    ui.input_radio_buttons(
+                        "overlay_ext_scale",
+                        "The model predicts",
+                        {"total": "Totals (same as the response)", "unit": "Per unit of weight (multiplied by the weight)"},
+                        selected="total",
+                    ),
+                    ui.input_select(
+                        "overlay_ext_objective", "Objective (for PoDE)", DEVIANCE_OBJECTIVES, selected="gamma"
+                    ),
+                    ui.input_numeric("overlay_ext_power", "Tweedie var.power", 1.5, min=1.01, max=1.99, step=0.05),
+                    ui.input_checkbox("overlay_ext_base", "Multiply predictions by a base", False),
+                    ui.panel_conditional(
+                        "input.overlay_ext_base",
+                        ui.input_file(
+                            "overlay_ext_base_file", "Base model pickle (optional)", accept=[".pkl", ".pickle"]
+                        ),
+                        ui.p(
+                            "Without a base file the base is the weighted average of the response and weight of the "
+                            "in-sample data (or of the KPI when none is loaded).",
+                            class_="text-muted small",
+                        ),
+                    ),
                 ),
                 ui.p(
                     "Files read in here appear in the Base model list. Only open model files you trust: loading a "
@@ -1568,6 +1638,7 @@ def make_app(
                         "app": "Model selected in the app",
                         "gbm_pkl": "GBM: read in model.pkl",
                         "glm_rb": "GLM: read in ratebook (.xlsx)",
+                        "external": "External model: read in a pickle (.pkl)",
                     },
                     selected="gbm_pkl",
                 ),
@@ -1584,6 +1655,39 @@ def make_app(
                     ui.input_file("score_rb_file", "GLM ratebook (.xlsx)", accept=[".xlsx"]),
                     ui.p(
                         "Predictions are the base prediction times the relativity of each feature level.",
+                        class_="text-muted small",
+                    ),
+                ),
+                ui.panel_conditional(
+                    "input.score_source == 'external'",
+                    ui.input_file("score_ext_file", "Model pickle (.pkl)", accept=[".pkl", ".pickle"]),
+                    ui.input_selectize(
+                        "score_ext_features",
+                        "Feature columns the model was fitted on",
+                        choices=[],
+                        multiple=True,
+                    ),
+                    ui.input_radio_buttons(
+                        "score_ext_scale",
+                        "The model predicts",
+                        {"total": "Totals (same as the response)", "unit": "Per unit of weight (multiplied by the weight)"},
+                        selected="total",
+                    ),
+                    ui.input_checkbox("score_ext_base", "Multiply predictions by a base", False),
+                    ui.panel_conditional(
+                        "input.score_ext_base",
+                        ui.input_file(
+                            "score_ext_base_file", "Base model pickle (optional)", accept=[".pkl", ".pickle"]
+                        ),
+                        ui.p(
+                            "Without a base file the base is the weighted average of the response and weight in the "
+                            "data (chosen under 3. KPI & Model Objective).",
+                            class_="text-muted small",
+                        ),
+                    ),
+                    ui.p(
+                        "The model's predict(DataFrame) is called on the chosen columns. Encode categorical columns the "
+                        "way the model expects. Only open model files you trust: loading a pickle can run code.",
                         class_="text-muted small",
                     ),
                 ),
@@ -3942,18 +4046,92 @@ def make_app(
             family: str,
             model,
         ) -> str:
-            """The response of a base model; a ratebook has none, so the app's response is used."""
-            return response() if family == "ratebook" else model.response
+            """The response of a base model, or the response chosen for the loaded in-sample data. A ratebook has none,
+            so the app's response is used."""
+            default = response() if family in ("ratebook", "external") else model.response
+            return overlay_chosen("overlay_data_response", default)
 
         def expected_for(
             family: str,
             model,
             frame: pd.DataFrame,
         ) -> np.ndarray:
-            """Expected (predicted) values of a model for a frame, scored with the model's own method."""
+            """Expected (predicted) values of a model for a frame, scored with the model's own method, using the weight
+            chosen for the loaded in-sample data (the model's own weight when none is loaded)."""
+            chosen = overlay_chosen("overlay_data_weight", model.weight if family != "external" else weight())
             if family == "ratebook":
-                return score_ratebook(model, frame, model.weight)[0]
+                return score_ratebook(model, frame, chosen)[0]
+            if family == "external":
+                base = None
+                if model.multiply_by_base:
+                    if model.base_estimator is not None:
+                        base = base_for_rows(frame, model.base_estimator, model.base_features)
+                    else:  # the weighted average response of the training rows
+                        reference = overlay_frames()[0]
+                        base = base_for_rows(
+                            reference, response=response_for(family, model), weight=chosen
+                        )
+                return model.score(frame, chosen, base=base)
+            frame = weight_column_for(model, frame, chosen)
             return model.score(frame) if family == "glm" else score_gbm(model, frame)
+
+        def weight_column_for(model, frame: pd.DataFrame, chosen: str) -> pd.DataFrame:
+            """The frame with the model's weight column set to the chosen weight. A model built with no weight (N) is
+            left as it is, since its predictions are not scaled by a weight."""
+            if model.weight == "N" or chosen == model.weight:
+                return frame
+            if chosen != "N" and chosen not in frame.columns:
+                raise ValueError(f"the data has no '{chosen}' weight column")
+            frame = frame.copy()
+            frame[model.weight] = frame[chosen] if chosen != "N" else 1.0
+            return frame
+
+        @reactive.effect
+        def _overlay_ext_feature_choices():
+            """The external model's feature columns leave out the response, weight and train_test, as the Overlays
+            feature drop-down leaves them out of the Non-modelled features. Chosen columns that stay are kept."""
+            excluded = {response(), weight(), *NOT_NON_MODELLED}
+            choices = [c for c in all_cols if c not in excluded]
+            with reactive.isolate():
+                current = list(input.overlay_ext_features() or [])
+            ui.update_selectize(
+                "overlay_ext_features", choices=choices, selected=[c for c in current if c in choices]
+            )
+
+        @reactive.effect
+        @reactive.event(input.overlay_ext_base, ignore_init=True)
+        def _overlay_ext_base_toggle():
+            """Apply Multiply predictions by a base to the external models already read in, as well as to new ones."""
+            on = bool(input.overlay_ext_base())
+            for item in overlay_uploads():
+                if item["family"] == "external":
+                    item["model"].multiply_by_base = on
+
+        @reactive.effect
+        @reactive.event(input.overlay_ext_base_file, ignore_init=True)
+        def _overlay_ext_base_file_read():
+            """Read the base pickle and use it for the external models already read in."""
+            files = input.overlay_ext_base_file()
+            if not files:
+                return
+            externals = [item for item in overlay_uploads() if item["family"] == "external"]
+            if not externals:
+                ui.notification_show("Read in the external model first; the base file applies to it.", type="warning")
+                return
+            try:
+                base = read_external_model(files[0]["datapath"])
+            except Exception as e:
+                _notify_error("Could not read the base model", e)
+                return
+            for item in externals:
+                model = item["model"]
+                model.base_estimator = base
+                model.base_features = _detected_features(model_feature_names(base), all_cols, "Overlays") or list(
+                    model.features
+                )
+                model.multiply_by_base = True
+            ui.update_checkbox("overlay_ext_base", value=True)
+            ui.notification_show("Base model read in: the external model's predictions are multiplied by it.", type="message")
 
         @reactive.effect
         @reactive.event(input.overlay_model_file, ignore_init=True)
@@ -3964,7 +4142,36 @@ def make_app(
                 return
             f = files[0]
             try:
-                if f["name"].lower().endswith(".xlsx"):
+                if input.overlay_file_kind() == "external":
+                    estimator = read_external_model(f["datapath"])
+                    features = list(input.overlay_ext_features() or [])
+                    if not features:  # the model's own feature names, when it stores them
+                        features = _detected_features(model_feature_names(estimator), all_cols, "Overlays")
+                        ui.update_selectize("overlay_ext_features", selected=features)
+                    if not features:
+                        raise ValueError("choose the feature columns the model was fitted on")
+                    name = Path(f["name"]).stem
+                    base_estimator, base_features = None, []
+                    if input.overlay_ext_base() and input.overlay_ext_base_file():
+                        base_estimator = read_external_model(input.overlay_ext_base_file()[0]["datapath"])
+                        base_features = _detected_features(
+                            model_feature_names(base_estimator), all_cols, "Overlays"
+                        ) or list(features)
+                    external = ExternalModel(
+                        estimator=estimator,
+                        name=name,
+                        features=features,
+                        response=response(),  # informational: the response and weight used are looked up when needed
+                        weight=weight(),
+                        scale=input.overlay_ext_scale() or "total",
+                        objective=input.overlay_ext_objective() or "gamma",
+                        var_power=float(input.overlay_ext_power() or 1.5),
+                        multiply_by_base=bool(input.overlay_ext_base()),
+                        base_estimator=base_estimator,
+                        base_features=base_features,
+                    )
+                    item = {"family": "external", "model": external, "name": name}
+                elif f["name"].lower().endswith(".xlsx"):
                     ratebook = read_ratebook(f["datapath"])
                     item = {"family": "ratebook", "model": ratebook, "name": ratebook.model_name or f["name"]}
                 else:
@@ -4054,6 +4261,48 @@ def make_app(
             overlay_candidate.set(None)
             overlay_check_state.set(None)
             ui.notification_show(f"Loaded {len(data):,} unseen rows for the overlays.", type="message")
+
+        def overlay_weight_values(frame: pd.DataFrame, family: str, model) -> np.ndarray:
+            """The weight of each row of ``frame``: the chosen Weight column (in-sample data, or the app's weight for an
+            external model), otherwise the model's own weight. Rows count 1 when the weight is N."""
+            name = overlay_chosen("overlay_data_weight", weight() if family == "external" else model.weight)
+            if name == "N":
+                return np.ones(len(frame))
+            if name not in frame.columns:
+                raise ValueError(f"the data has no '{name}' weight column")
+            return pd.to_numeric(frame[name], errors="coerce").to_numpy(dtype=float)
+
+        def overlay_chosen(input_id: str, default):
+            """The Overlays Data drop-down ``input_id`` when in-sample data is loaded, otherwise ``default``."""
+            if overlay_data() is None:
+                return default
+            try:
+                value = input[input_id]()
+            except SilentException:
+                return default
+            return value or default
+
+        @render.ui
+        def overlay_data_columns():
+            """Response and weight drop-downs for the in-sample data loaded on the Overlays tab, from its numeric columns."""
+            data = overlay_data()
+            if data is None:
+                return None
+            numeric = [
+                c for c in data.columns if pd.api.types.is_numeric_dtype(data[c]) and not pd.api.types.is_bool_dtype(data[c])
+            ]
+            with reactive.isolate():  # the app's Response and Weight are the starting choices only
+                app_response, app_weight = response(), weight()
+            default_response = app_response if app_response in numeric else (numeric[0] if numeric else "")
+            default_weight = app_weight if app_weight == "N" or app_weight in numeric else "N"
+            return ui.TagList(
+                ui.input_select(
+                    "overlay_data_response", "Response column (in-sample data)", numeric, selected=default_response
+                ),
+                ui.input_select(
+                    "overlay_data_weight", "Weight column (in-sample data)", ["N"] + numeric, selected=default_weight
+                ),
+            )
 
         @render.text
         def overlay_data_status():
@@ -4176,6 +4425,7 @@ def make_app(
             try:
                 expected = expected_for(family, model, train)
                 actual = train[response_name].to_numpy(dtype=float)
+                weights = overlay_weight_values(train, family, model)
             except Exception as e:
                 _notify_error("Could not score the data with the base model", e)
                 return
@@ -4198,7 +4448,7 @@ def make_app(
                         minimum, maximum = (None, None) if categorical else spec_chart_limits(feat_df, feature)
                         keys = band_starts(train[feature], banding, levels, minimum, maximum)
                         suggestion = suggest(
-                            band_table(actual, expected, keys),
+                            band_table(actual, expected, keys, weight=weights),
                             bootstrap_intervals(actual, expected, keys, samples=samples, percents=percents),
                             percents=percents,
                         )
@@ -4254,7 +4504,7 @@ def make_app(
                 {
                     "Band": [band_label(start, cand["banding"], cand["levels"]) for start in s.index],
                     "Start": s.index.to_numpy(dtype=float),
-                    "Rows": s["n"].to_numpy(),
+                    "Weight": s["W"].round(2).to_numpy(),
                     "Actual": s["A"].round(2).to_numpy(),
                     "Expected": s["E"].round(2).to_numpy(),
                     "A/E": s["AE"].round(4).to_numpy(),
@@ -4695,7 +4945,8 @@ def make_app(
             model, family = item["model"], item["family"]
             group = overlays_on_base(model)  # every saved overlay on this base model, applied together
             test = test.reset_index(drop=True)
-            missing = [c for c in [item["response"], model.weight] if c not in test.columns and c != "N"]
+            weight_name = overlay_chosen("overlay_data_weight", weight() if family == "external" else model.weight)
+            missing = [c for c in [item["response"], weight_name] if c not in test.columns and c != "N"]
             if missing:
                 return None, f"The test data has no column {', '.join(missing)}, so the metrics cannot be compared."
             try:
@@ -4707,11 +4958,14 @@ def make_app(
                 objective = input.overlay_ratebook_objective() or "poisson"
                 power = float(input.overlay_ratebook_power() or 1.5)
                 basis = "average"
+            elif family == "external":
+                objective, power = model_objective_power(model)
+                basis = "average" if model.scale == "unit" and weight_name == "N" else "rate_weighted"
             else:
                 objective, power = model_objective_power(model)
                 basis = model_weight_basis(model)
             kwargs = dict(
-                weight=model.weight,
+                weight=weight_name,
                 objective=objective,
                 tweedie_power=power,
                 dataset_label="Test rows",
@@ -4747,7 +5001,7 @@ def make_app(
             comparison, message = overlay_metric_result()
             req(comparison is not None, message is None)
             item = next(i for i in overlays() if i["overlay"].name == input.overlay_eval())
-            kind = "GBM" if item["family"] == "gbm" else "GLM"
+            kind = {"gbm": "GBM", "external": "External"}.get(item["family"], "GLM")
             return metrics_comparison_table(comparison, f"{kind} + Overlay", kind)
 
         @render.text
@@ -4987,6 +5241,33 @@ def make_app(
             return data
 
         @reactive.effect
+        def _score_ext_feature_choices():
+            """The columns of the loaded scoring data are the choices for an external model's feature columns."""
+            data = score_data()
+            if data is not None:
+                ui.update_selectize("score_ext_features", choices=list(data.columns))
+
+        @reactive.effect
+        @reactive.event(input.score_ext_file, ignore_init=True)
+        def _score_ext_features_from_file():
+            """Select the feature names stored in the model file, when it has them."""
+            files = input.score_ext_file()
+            if not files:
+                return
+            try:
+                names = model_feature_names(read_external_model(files[0]["datapath"]))
+            except Exception:
+                return  # the file's own error is shown when the model is scored
+            data = score_data()
+            columns = list(data.columns) if data is not None else []
+            if names:
+                ui.update_selectize(
+                    "score_ext_features",
+                    choices=list(dict.fromkeys(columns + names)),
+                    selected=_detected_features(names, columns or names, "Scoring"),
+                )
+
+        @reactive.effect
         @reactive.event(input.score_load)
         async def _score_load():
             """Load the scoring CSV named on the Scoring tab."""
@@ -5051,6 +5332,46 @@ def make_app(
                     "response": model.response,
                     "weight": model.weight,
                 }
+            if source == "external":
+                files = input.score_ext_file()
+                if not files:
+                    return {"error": "Read in a model pickle (.pkl) file."}
+                try:
+                    model = read_external_model(files[0]["datapath"])
+                except Exception as e:
+                    return {"error": f"Could not read the model: {e}"}
+                features = list(input.score_ext_features() or [])
+                if not features:  # the model's own feature names, when it stores them
+                    data = score_data()
+                    columns = list(data.columns) if data is not None else []
+                    features = _detected_features(model_feature_names(model), columns, "Scoring", warn=False)
+                if not features:
+                    return {"error": "Choose the feature columns the model was fitted on."}
+                base_estimator, base_features = None, []
+                if input.score_ext_base() and input.score_ext_base_file():
+                    try:
+                        base_estimator = read_external_model(input.score_ext_base_file()[0]["datapath"])
+                    except Exception as e:
+                        return {"error": f"Could not read the base model: {e}"}
+                    data = score_data()
+                    columns = list(data.columns) if data is not None else []
+                    base_features = _detected_features(
+                        model_feature_names(base_estimator), columns, "Scoring", warn=False
+                    ) or list(features)
+                return {
+                    "kind": "external",
+                    "model": model,
+                    "name": Path(files[0]["name"]).stem,
+                    "objective": None,
+                    "power": None,
+                    "response": None,
+                    "weight": None,
+                    "features": features,
+                    "scale": input.score_ext_scale() or "total",
+                    "multiply_by_base": bool(input.score_ext_base()),
+                    "base_estimator": base_estimator,
+                    "base_features": base_features,
+                }
             if source == "gbm_pkl":
                 files = input.score_gbm_file()
                 if not files:
@@ -5092,7 +5413,12 @@ def make_app(
             loaded = score_model_loaded()
             if loaded.get("error"):
                 return ui.p(loaded["error"], class_="text-muted small")
-            detail = {"glm": "GLM built in the app", "gbm": "GBM", "ratebook": "GLM ratebook"}[loaded["kind"]]
+            detail = {
+                "glm": "GLM built in the app",
+                "gbm": "GBM",
+                "ratebook": "GLM ratebook",
+                "external": "external model",
+            }[loaded["kind"]]
             if loaded["kind"] == "ratebook":
                 detail += f", {len(loaded['model'].features)} features, base prediction {loaded['model'].base_prediction:,.4g}"
             elif loaded["kind"] == "gbm":
@@ -5161,10 +5487,45 @@ def make_app(
                     await asyncio.sleep(0)
                     if loaded["kind"] == "ratebook":
                         predictions, notes = score_ratebook(loaded["model"], data, input.score_weight() or "N")
+                    elif loaded["kind"] == "external":
+                        weight_for_scale = input.score_weight() or "N"
+                        per_unit_scale = loaded["scale"] == "unit" and weight_for_scale != "N"
+                        if loaded["scale"] == "unit" and weight_for_scale == "N":
+                            notes.append("Per unit of weight was chosen but no weight column is selected, so the predictions are not scaled.")
+                        base = None
+                        if loaded["multiply_by_base"]:
+                            base = base_for_rows(
+                                data,
+                                loaded["base_estimator"],
+                                loaded["base_features"],
+                                response=input.score_response() or None,
+                                weight=weight_for_scale,
+                            )
+                            notes.append(
+                                "Predictions are multiplied by "
+                                + (
+                                    "the base model's prediction for each row."
+                                    if loaded["base_estimator"] is not None
+                                    else f"the weighted average response ({float(np.mean(base)):,.4g})."
+                                )
+                            )
+                        predictions = score_external_model(
+                            loaded["model"],
+                            data,
+                            loaded["features"],
+                            weight_for_scale if per_unit_scale else None,
+                            base=base,
+                        )
+                        if loaded["scale"] == "unit" and per_unit_scale:
+                            notes.append(f"Predictions are the model's output multiplied by {weight_for_scale} (expected totals).")
                     elif loaded["kind"] == "gbm":
-                        predictions = score_gbm(loaded["model"], data)
+                        predictions = score_gbm(
+                            loaded["model"], weight_column_for(loaded["model"], data, input.score_weight() or "N")
+                        )
                     else:
-                        predictions = loaded["model"].score(data)
+                        predictions = loaded["model"].score(
+                            weight_column_for(loaded["model"], data, input.score_weight() or "N")
+                        )
                     progress.set(2, message="Scoring", detail="Calculating metrics")
                     await asyncio.sleep(0)
                     objective, power = loaded.get("objective"), loaded.get("power")
@@ -5185,6 +5546,8 @@ def make_app(
                                 weight_basis=(
                                     ratebook_weight_basis(loaded["model"])
                                     if loaded["kind"] == "ratebook"
+                                    else "total"
+                                    if loaded["kind"] == "external"
                                     else model_weight_basis(loaded["model"])
                                 ),
                             )
@@ -5194,9 +5557,10 @@ def make_app(
                         metrics_error = "No response column selected, so metrics were skipped."
                     progress.set(3, message="Scoring", detail="Done")
             except Exception as e:
+                traceback.print_exc()  # the full traceback, for the terminal
                 _notify_error("Could not score the data", e)
                 return
-            per_unit = loaded["kind"] != "ratebook" and model_weight_basis(loaded["model"]) == "average"
+            per_unit = loaded["kind"] in ("glm", "gbm") and model_weight_basis(loaded["model"]) == "average"
             score_result.set(
                 {
                     "predictions": np.asarray(predictions, dtype=float),

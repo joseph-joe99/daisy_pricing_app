@@ -3605,3 +3605,180 @@ def test_overlay_ranges_can_be_set_per_calculation_and_are_validated():
     out = overlay.suggest(table, intervals, percents=(60, 90, 95))
     assert set(out["status"]) <= {"Adjust", "Review", "Keep at 1"}
     assert out.loc[1.0, "status"] == "Adjust"  # A/E 1.5 is outside its widest (95%) range
+
+
+class _ExternalStub:
+    """A stand-in for a model fitted outside Daisy: predicts 2 x the first feature plus 1 for each row."""
+
+    def predict(self, X):
+        return 2 * X["age"].to_numpy(float) + 1
+
+
+def test_external_model_pickle_needs_a_predict_method(tmp_path):
+    from daisy.scoring import read_external_model
+
+    good = tmp_path / "good.pkl"
+    good.write_bytes(pickle.dumps(_ExternalStub()))
+    assert callable(read_external_model(good).predict)
+    bad = tmp_path / "bad.pkl"
+    bad.write_bytes(pickle.dumps({"not": "a model"}))
+    with pytest.raises(ValueError, match="predict"):
+        read_external_model(bad)
+
+
+def test_external_model_scores_the_chosen_columns_as_totals():
+    from daisy.scoring import score_external_model
+
+    d = pd.DataFrame({"age": [20.0, 30.0], "other": ["x", "y"], "N": [0.5, 2.0]})
+    predictions = score_external_model(_ExternalStub(), d, ["age"])
+    assert predictions.tolist() == [41.0, 61.0]
+
+
+def test_external_model_per_unit_output_is_multiplied_by_weight():
+    from daisy.scoring import score_external_model
+
+    d = pd.DataFrame({"age": [20.0, 30.0], "N": [0.5, 2.0]})
+    predictions = score_external_model(_ExternalStub(), d, ["age"], weight_column="N")
+    assert predictions.tolist() == [20.5, 122.0]
+
+
+def test_external_model_reports_missing_features_and_wrong_row_counts():
+    from daisy.scoring import score_external_model
+
+    d = pd.DataFrame({"age": [20.0, 30.0]})
+    with pytest.raises(ValueError, match="missing model features: income"):
+        score_external_model(_ExternalStub(), d, ["income"])
+    with pytest.raises(ValueError, match="choose the feature columns"):
+        score_external_model(_ExternalStub(), d, [])
+
+    class _Short:
+        def predict(self, X):
+            return [1.0]
+
+    with pytest.raises(ValueError, match="returned 1 predictions for 2 rows"):
+        score_external_model(_Short(), d, ["age"])
+
+
+def test_external_model_overlay_wrapper_has_the_attributes_overlays_read():
+    from daisy.gbm import model_objective_power, model_weight_basis
+    from daisy.scoring import ExternalModel
+
+    d = pd.DataFrame({"age": [20.0, 30.0], "E": [0.5, 2.0]})
+    total = ExternalModel(_ExternalStub(), "ext", ["age"], "y", weight="E", scale="total", objective="gamma", var_power=1.5)
+    assert total.score(d).tolist() == [41.0, 61.0]
+    assert model_objective_power(total) == ("gamma", 1.5)
+    assert model_weight_basis(total) == "total"
+    per_unit = ExternalModel(_ExternalStub(), "ext", ["age"], "y", weight="E", scale="unit", objective="gamma")
+    assert per_unit.score(d).tolist() == [20.5, 122.0]  # output x weight
+    assert model_weight_basis(per_unit) == "total"
+    no_weight = ExternalModel(_ExternalStub(), "ext", ["age"], "y", weight="N", scale="unit", objective="gamma")
+    assert no_weight.score(d).tolist() == [41.0, 61.0]  # no weight column: the output is used as it is
+    assert model_weight_basis(no_weight) == "average"
+
+
+def test_model_feature_names_are_read_from_fitted_models():
+    from daisy.scoring import model_feature_names
+
+    class _SklearnLike:
+        feature_names_in_ = np.array(["age", "vehicle_value"], dtype=object)
+
+    class _LightGBMWrapper:
+        feature_name_ = ["age", "seats"]
+
+    class _Booster:
+        def feature_name(self):
+            return ["driver_age"]
+
+    class _XGBoostLike:
+        def get_booster(self):
+            return SimpleNamespace(feature_names=["power"])
+
+    assert model_feature_names(_SklearnLike()) == ["age", "vehicle_value"]
+    assert model_feature_names(_LightGBMWrapper()) == ["age", "seats"]
+    assert model_feature_names(_Booster()) == ["driver_age"]
+    assert model_feature_names(_XGBoostLike()) == ["power"]
+    assert model_feature_names(_ExternalStub()) == []
+
+
+class _LightGBMStyleRegressor:
+    """Like a LightGBM regressor pickled without its class count: predict compares it with 2 (as LightGBM does)."""
+
+    _n_classes = None
+
+    def predict(self, X):
+        if self._n_classes > 2:
+            raise AssertionError("multiclass")
+        return np.zeros(len(X))
+
+
+def test_external_model_without_a_class_count_still_predicts(tmp_path):
+    from daisy.scoring import read_external_model, score_external_model
+
+    path = tmp_path / "regressor.pkl"
+    path.write_bytes(pickle.dumps(_LightGBMStyleRegressor()))
+    model = read_external_model(path)
+    assert model._n_classes == -1
+    d = pd.DataFrame({"age": [20.0, 30.0]})
+    assert score_external_model(model, d, ["age"]).tolist() == [0.0, 0.0]
+
+
+def test_external_model_score_takes_the_weight_column_to_scale_by():
+    from daisy.scoring import ExternalModel
+
+    d = pd.DataFrame({"age": [20.0, 30.0], "E": [0.5, 2.0], "N": [1.0, 1.0]})
+    model = ExternalModel(_ExternalStub(), "ext", ["age"], "y", weight="N", scale="unit")
+    assert model.score(d).tolist() == [41.0, 61.0]  # its own weight is N: output used as it is
+    assert model.score(d, "E").tolist() == [20.5, 122.0]  # the weight chosen for the data scales it
+    assert model.score(d, "N").tolist() == [41.0, 61.0]
+
+
+def test_weighted_average_response_is_the_exposure_weighted_mean():
+    from daisy.scoring import weighted_average_response
+
+    assert weighted_average_response([10.0, 20.0], [1.0, 3.0]) == 17.5  # (10 + 60) / 4
+    assert weighted_average_response([10.0, 20.0]) == 15.0  # no weight: plain average
+    assert weighted_average_response([10.0, np.nan, 30.0], [1.0, 1.0, 0.0]) == 10.0  # blank response, zero weight
+    with pytest.raises(ValueError, match="positive weight"):
+        weighted_average_response([np.nan], [1.0])
+
+
+def test_base_model_or_weighted_average_is_multiplied_into_the_prediction():
+    from daisy.scoring import ExternalModel, base_for_rows, score_external_model
+
+    d = pd.DataFrame({"age": [20.0, 30.0], "y": [10.0, 20.0], "E": [1.0, 3.0]})
+    constant = base_for_rows(d, response="y", weight="E")
+    assert constant == 17.5
+    # output 41 and 61 times the weighted-average base
+    assert score_external_model(_ExternalStub(), d, ["age"], base=constant).tolist() == [41.0 * 17.5, 61.0 * 17.5]
+    model = ExternalModel(_ExternalStub(), "ext", ["age"], "y", weight="E", scale="unit", multiply_by_base=True)
+    assert model.score(d, base=constant).tolist() == [41.0 * 17.5 * 1.0, 61.0 * 17.5 * 3.0]
+    per_row = base_for_rows(d, base_estimator=_ExternalStub(), base_features=["age"])
+    assert per_row.tolist() == [41.0, 61.0]
+    assert score_external_model(_ExternalStub(), d, ["age"], base=per_row).tolist() == [41.0**2, 61.0**2]
+    with pytest.raises(ValueError, match="choose the response column"):
+        base_for_rows(d)
+
+
+def test_band_table_sums_the_weight_per_band_and_keeps_the_row_count():
+    from daisy.overlay import band_table
+
+    actual = np.array([10.0, 20.0, 30.0])
+    expected = np.array([9.0, 18.0, 33.0])
+    keys = np.array([0.0, 0.0, 1.0])
+    weight = np.array([2.0, 3.0, 4.0])
+    table = band_table(actual, expected, keys, weight=weight)
+    assert table.loc[0.0, "n"] == 2 and table.loc[0.0, "W"] == 5.0
+    assert table.loc[1.0, "n"] == 1 and table.loc[1.0, "W"] == 4.0
+    unweighted = band_table(actual, expected, keys)
+    assert unweighted["W"].tolist() == unweighted["n"].tolist()
+
+
+def test_compare_gbm_metrics_accepts_dataset_as_the_index():
+    from daisy.gbm import compare_gbm_metrics
+
+    new = pd.DataFrame({"Dataset": ["Test"], "GINI": [0.4]}).set_index("Dataset")
+    old = pd.DataFrame({"Dataset": ["Test"], "GINI": [0.3]}).set_index("Dataset")
+    result = compare_gbm_metrics(new, old)
+    assert set(result["Metric"]) == {"GINI"}
+    with pytest.raises(ValueError, match="no Dataset column"):
+        compare_gbm_metrics(pd.DataFrame({"GINI": [0.4]}), old)

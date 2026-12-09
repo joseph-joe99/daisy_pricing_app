@@ -12,6 +12,16 @@ The **Scoring** tab scores a cleaned CSV of unseen data and measures the predict
      is applied to the new data. `model.pkl` is the complete model.
    - **GLM:** a ratebook (`.xlsx`). Predictions are the base prediction times the relativity of each feature's level
      and, for GLM interactions, the interaction factor (see [models](models.md)).
+   - **External model:** a pickle (`.pkl`) of any model built outside Daisy, such as a fitted scikit-learn or LightGBM
+     model. Pick the feature columns the model was fitted on (they are selected for you when the pickle stores its feature names, as scikit-learn, LightGBM and XGBoost models do); Daisy calls the model's `predict` on those columns of
+     the scoring data and uses its output as the prediction. Choose whether the model predicts totals (the same as
+     the response) or per unit of weight, in which case Daisy multiplies by the weight column. Categorical columns
+     must be encoded the way the model expects, because Daisy passes the columns as they are in the CSV.
+     Tick *Multiply predictions by a base* to multiply each prediction by a base first: the prediction of a base
+     pickle you read in (one per row), or without a base file the weighted average of the response and weight in the
+     data. The base comes before the per-unit weight scaling, as the ratebook does with its base prediction.
+     Metrics, charts and the report work as for the other models. The model's objective is not known, so pick it
+     under KPI & Model Objective.
 3. **KPI & Model Objective:** choose the response and weight columns. Pick *None* to skip metrics. For a ratebook,
    pick its objective and Tweedie variance power, which PoDE uses.
 
@@ -35,5 +45,6 @@ The **Scoring** tab scores a cleaned CSV of unseen data and measures the predict
 
 - For a model that uses the weight, a row with a weight of 0 is scored as 0, and a row with a missing or negative
   weight is scored as blank (NaN).
-- Only open model files you trust, because loading a pickle can run code.
+- Only open model files you trust, because loading a pickle can run code. An other-model pickle must have a
+  `predict` method that takes a DataFrame and returns one number per row.
 - The scoring logic lives in `daisy/scoring.py`.

@@ -12,6 +12,13 @@ training rows, and the adjustment is checked on test rows.
 2. **Read Model (optional):** read in a GBM `model.pkl` or Model bundle, or a GLM ratebook (`.xlsx`). These appear in
    the Base model list. For a ratebook, pick its objective and Tweedie variance power under Parameters, because a
    ratebook does not record them.
+   - **External model (.pkl):** choose *External model* as the file type first, then set the feature columns the model
+     was fitted on (selected for you when the pickle stores its feature names, as scikit-learn, LightGBM and XGBoost
+     models do), whether it predicts totals or per unit of weight, and its objective
+     and Tweedie variance power. Read the pickle in after setting these, because they are kept with the model when it is
+     read in. The response and weight come from the app's Response and Weight, or from the in-sample data's
+     Response and Weight when in-sample data is loaded. Daisy calls the model's `predict` on the chosen columns of the data, like the Scoring tab's external model
+     (see [scoring](scoring.md)). Encode categorical columns the way the model expects.
 3. **Model & Bootstrap Samples:** choose the base model and the number of bootstrap samples (default 500).
 4. **Calculate suggestions for all features** works through the base model's modelled features and the other data
    columns (Non-modelled). For each feature it groups the rows into bands and bootstraps each band's actual / expected
@@ -56,3 +63,7 @@ GINI, PoDE, RMSE and Within 5, 10 and 20%, with the change and whether it improv
 - A level that is unseen in training, or blank, uses a relativity of 1.
 - Unsaved edits to the grid are lost when you switch features.
 - Non-modelled columns with many distinct values make the calculation slower.
+- An external model with *Multiply predictions by a base* uses a base pickle's prediction for each row, or the
+  weighted average response of the training rows when no base file is given. Ticking the box or choosing the base
+  file applies to external models already read in, so they can be set after the model.
+- An external model has no importance ranking, so its modelled features keep the order they were chosen in.

@@ -94,6 +94,141 @@ def read_gbm_pickle(path) -> GBMModel:
     return model
 
 
+def read_external_model(path):
+    """Load a model built outside Daisy from a pickle file: any object with a ``predict`` method that takes a
+    DataFrame of the feature columns and returns one prediction per row (for example a fitted scikit-learn or
+    LightGBM model).
+
+    Only open model files you trust: unpickling can run code.
+    """
+    with open(path, "rb") as handle:
+        model = pickle.load(handle)
+    if not callable(getattr(model, "predict", None)):
+        raise ValueError("the pickle has no predict method, so it cannot score data")
+    # A LightGBM scikit-learn regressor pickled without its class count (None) fails in predict on some LightGBM
+    # versions. -1 is what LightGBM itself uses for a model that is not a classifier.
+    if hasattr(model, "_n_classes") and getattr(model, "_n_classes") is None:
+        model._n_classes = -1
+    return model
+
+
+def model_feature_names(estimator) -> list[str]:
+    """The feature names a fitted model stores, in the order it uses them, or ``[]`` when it stores none.
+
+    Covers scikit-learn (``feature_names_in_``), LightGBM (the scikit-learn wrapper's ``feature_name_`` and the
+    Booster's ``feature_name()``) and XGBoost (the booster's ``feature_names``).
+    """
+    names = getattr(estimator, "feature_names_in_", None)
+    if names is None:
+        names = getattr(estimator, "feature_name_", None)
+    if names is None and callable(getattr(estimator, "feature_name", None)):
+        names = estimator.feature_name()
+    if names is None and callable(getattr(estimator, "get_booster", None)):
+        try:
+            names = estimator.get_booster().feature_names
+        except Exception:
+            names = None
+    return [str(name) for name in names] if names is not None else []
+
+
+def weighted_average_response(response, weight=None) -> float:
+    """The weighted average of a response: sum(response x weight) / sum(weight), over rows with a response and a
+    positive weight. Without a weight (None) it is the plain average."""
+    y = pd.to_numeric(pd.Series(np.asarray(response)), errors="coerce").to_numpy(dtype=float)
+    w = (
+        np.ones(len(y))
+        if weight is None
+        else pd.to_numeric(pd.Series(np.asarray(weight)), errors="coerce").to_numpy(dtype=float)
+    )
+    usable = np.isfinite(y) & np.isfinite(w) & (w > 0)
+    if not usable.any():
+        raise ValueError("no rows with a response and a positive weight, so the base cannot be worked out")
+    return float(np.sum(y[usable] * w[usable]) / np.sum(w[usable]))
+
+
+def base_for_rows(
+    d: pd.DataFrame,
+    base_estimator=None,
+    base_features: list[str] | None = None,
+    response: str | None = None,
+    weight: str | None = None,
+):
+    """The base that a model's prediction is multiplied by: the base model's prediction for each row when a base
+    model is given, otherwise the weighted average of ``response`` on ``d`` (one value for every row)."""
+    if base_estimator is not None:
+        return score_external_model(base_estimator, d, base_features or [])
+    if response is None or response not in d.columns:
+        raise ValueError("choose the response column to work out the base (or give a base model file)")
+    if weight not in (None, "N") and weight not in d.columns:
+        raise ValueError(f"the data has no '{weight}' weight column for the base")
+    return weighted_average_response(d[response], None if weight in (None, "N") else d[weight])
+
+
+def score_external_model(
+    model,
+    d: pd.DataFrame,
+    features: list[str],
+    weight_column: str | None = None,
+    base=None,
+) -> np.ndarray:
+    """Predictions of an external model on ``d``, using only the ``features`` columns.
+
+    The model's output is taken as totals. When ``base`` is given (a number, or one value per row) the output is
+    multiplied by it first. When ``weight_column`` is given, the output is taken per unit of weight and multiplied
+    by that column, to give expected totals.
+    """
+    if not features:
+        raise ValueError("choose the feature columns the model was fitted on")
+    missing = [feature for feature in features if feature not in d.columns]
+    if missing:
+        raise ValueError("the scoring data is missing model features: " + ", ".join(missing))
+    raw = np.asarray(model.predict(d[features].reset_index(drop=True)), dtype=float)
+    if raw.size != len(d):
+        raise ValueError(f"the model returned {raw.size:,} predictions for {len(d):,} rows")
+    predictions = raw.reshape(len(d))
+    if base is not None:
+        predictions = predictions * np.broadcast_to(np.asarray(base, dtype=float), predictions.shape)
+    if weight_column is not None:
+        if weight_column not in d.columns:
+            raise ValueError(f"the scoring data has no '{weight_column}' weight column")
+        predictions = predictions * pd.to_numeric(d[weight_column], errors="coerce").to_numpy(dtype=float)
+    return predictions
+
+
+@dataclass
+class ExternalModel:
+    """A model built outside Daisy, with the settings the overlays need: its feature columns, the response and weight
+    columns of the data it is scored on, how its output is scaled, and its objective for PoDE.
+
+    It has the same attributes as a Daisy GLM or GBM (``name``, ``features``, ``response``, ``weight``, ``objective``,
+    ``var_power`` and ``weight_basis``), so the overlay code can use it like the others."""
+
+    estimator: object
+    name: str
+    features: list
+    response: str
+    weight: str = "N"
+    scale: str = "total"  # "total": output is totals; "unit": output per unit of weight, scaled by the weight
+    objective: str | None = None
+    var_power: float | None = 1.5
+    multiply_by_base: bool = False  # multiply the output by a base: a base model's prediction, or the weighted average
+    base_estimator: object = None  # the base model, when one is given; None uses the weighted average response
+    base_features: list = field(default_factory=list)
+
+    @property
+    def weight_basis(self) -> str:
+        """``average`` only when the output is per unit and no weight column is set; otherwise the predictions are
+        totals, which Daisy records as ``rate_weighted`` (the basis that gives totals)."""
+        return "average" if self.scale == "unit" and self.weight == "N" else "rate_weighted"
+
+    def score(self, d: pd.DataFrame, weight: str | None = None, base=None) -> np.ndarray:
+        """Expected totals on ``d``: the estimator's output, multiplied by ``base`` when given, and scaled by a per-unit
+        model's weight column. ``weight`` is the column to scale by (default: the model's own weight)."""
+        column = self.weight if weight is None else weight
+        scaled = self.scale == "unit" and column != "N"
+        return score_external_model(self.estimator, d, self.features, column if scaled else None, base=base)
+
+
 # ---------------------------------------------------------------- GLM (ratebook)
 @dataclass
 class Ratebook:

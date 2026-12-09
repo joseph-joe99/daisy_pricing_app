@@ -787,11 +787,28 @@ def gbm_monotonicity_table(model: GBMModel) -> pd.DataFrame:
     )
 
 
+def _with_dataset_column(table: pd.DataFrame, label: str) -> pd.DataFrame:
+    """``table`` with its Dataset index turned back into a column. Raises a clear error when there is no Dataset."""
+    if "Dataset" not in table.columns and "Dataset" in (table.index.names or []):
+        table = table.reset_index()
+    if "Dataset" not in table.columns:
+        raise ValueError(
+            f"the {label} metrics table has no Dataset column (columns: {', '.join(map(str, table.columns))}). "
+            "Build it with the Dataset column, or set it as the index with set_index('Dataset')."
+        )
+    return table
+
+
 def compare_gbm_metrics(
     new: pd.DataFrame,
     old: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Compare metric tables and classify each change using the metric's better direction."""
+    """Compare metric tables and classify each change using the metric's better direction.
+
+    Each table needs a ``Dataset`` column (or ``Dataset`` as its index, as after ``set_index``) and one column per metric.
+    """
+    new = _with_dataset_column(new, "new")
+    old = _with_dataset_column(old, "old")
     metric_columns = [column for column in new.columns if column != "Dataset"]
     new_long = new.melt(id_vars="Dataset", value_vars=metric_columns, var_name="Metric", value_name="New")
     old_long = old.melt(id_vars="Dataset", value_vars=metric_columns, var_name="Metric", value_name="Old")
