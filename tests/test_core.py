@@ -3771,3 +3771,14 @@ def test_band_table_sums_the_weight_per_band_and_keeps_the_row_count():
     assert table.loc[1.0, "n"] == 1 and table.loc[1.0, "W"] == 4.0
     unweighted = band_table(actual, expected, keys)
     assert unweighted["W"].tolist() == unweighted["n"].tolist()
+
+
+def test_compare_gbm_metrics_accepts_dataset_as_the_index():
+    from daisy.gbm import compare_gbm_metrics
+
+    new = pd.DataFrame({"Dataset": ["Test"], "GINI": [0.4]}).set_index("Dataset")
+    old = pd.DataFrame({"Dataset": ["Test"], "GINI": [0.3]}).set_index("Dataset")
+    result = compare_gbm_metrics(new, old)
+    assert set(result["Metric"]) == {"GINI"}
+    with pytest.raises(ValueError, match="no Dataset column"):
+        compare_gbm_metrics(pd.DataFrame({"GINI": [0.4]}), old)
