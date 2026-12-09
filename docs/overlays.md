@@ -64,5 +64,6 @@ GINI, PoDE, RMSE and Within 5, 10 and 20%, with the change and whether it improv
 - Unsaved edits to the grid are lost when you switch features.
 - Non-modelled columns with many distinct values make the calculation slower.
 - An external model with *Multiply predictions by a base* uses a base pickle's prediction for each row, or the
-  weighted average response of the training rows when no base file is given.
+  weighted average response of the training rows when no base file is given. Ticking the box or choosing the base
+  file applies to external models already read in, so they can be set after the model.
 - An external model has no importance ranking, so its modelled features keep the order they were chosen in.

@@ -4099,6 +4099,41 @@ def make_app(
             )
 
         @reactive.effect
+        @reactive.event(input.overlay_ext_base, ignore_init=True)
+        def _overlay_ext_base_toggle():
+            """Apply Multiply predictions by a base to the external models already read in, as well as to new ones."""
+            on = bool(input.overlay_ext_base())
+            for item in overlay_uploads():
+                if item["family"] == "external":
+                    item["model"].multiply_by_base = on
+
+        @reactive.effect
+        @reactive.event(input.overlay_ext_base_file, ignore_init=True)
+        def _overlay_ext_base_file_read():
+            """Read the base pickle and use it for the external models already read in."""
+            files = input.overlay_ext_base_file()
+            if not files:
+                return
+            externals = [item for item in overlay_uploads() if item["family"] == "external"]
+            if not externals:
+                ui.notification_show("Read in the external model first; the base file applies to it.", type="warning")
+                return
+            try:
+                base = read_external_model(files[0]["datapath"])
+            except Exception as e:
+                _notify_error("Could not read the base model", e)
+                return
+            for item in externals:
+                model = item["model"]
+                model.base_estimator = base
+                model.base_features = _detected_features(model_feature_names(base), all_cols, "Overlays") or list(
+                    model.features
+                )
+                model.multiply_by_base = True
+            ui.update_checkbox("overlay_ext_base", value=True)
+            ui.notification_show("Base model read in: the external model's predictions are multiplied by it.", type="message")
+
+        @reactive.effect
         @reactive.event(input.overlay_model_file, ignore_init=True)
         def _overlay_load_file():
             """Read a model file uploaded on the Overlays tab: a ratebook (.xlsx) or a GBM pickle."""
