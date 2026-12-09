@@ -105,6 +105,10 @@ def read_external_model(path):
         model = pickle.load(handle)
     if not callable(getattr(model, "predict", None)):
         raise ValueError("the pickle has no predict method, so it cannot score data")
+    # A LightGBM scikit-learn regressor pickled without its class count (None) fails in predict on some LightGBM
+    # versions. -1 is what LightGBM itself uses for a model that is not a classifier.
+    if hasattr(model, "_n_classes") and getattr(model, "_n_classes") is None:
+        model._n_classes = -1
     return model
 
 

@@ -3698,3 +3698,25 @@ def test_model_feature_names_are_read_from_fitted_models():
     assert model_feature_names(_Booster()) == ["driver_age"]
     assert model_feature_names(_XGBoostLike()) == ["power"]
     assert model_feature_names(_ExternalStub()) == []
+
+
+class _LightGBMStyleRegressor:
+    """Like a LightGBM regressor pickled without its class count: predict compares it with 2 (as LightGBM does)."""
+
+    _n_classes = None
+
+    def predict(self, X):
+        if self._n_classes > 2:
+            raise AssertionError("multiclass")
+        return np.zeros(len(X))
+
+
+def test_external_model_without_a_class_count_still_predicts(tmp_path):
+    from daisy.scoring import read_external_model, score_external_model
+
+    path = tmp_path / "regressor.pkl"
+    path.write_bytes(pickle.dumps(_LightGBMStyleRegressor()))
+    model = read_external_model(path)
+    assert model._n_classes == -1
+    d = pd.DataFrame({"age": [20.0, 30.0]})
+    assert score_external_model(model, d, ["age"]).tolist() == [0.0, 0.0]
