@@ -4031,12 +4031,26 @@ def make_app(
             model,
             frame: pd.DataFrame,
         ) -> np.ndarray:
-            """Expected (predicted) values of a model for a frame, scored with the model's own method."""
+            """Expected (predicted) values of a model for a frame, scored with the model's own method, using the weight
+            chosen for the loaded in-sample data (the model's own weight when none is loaded)."""
+            chosen = overlay_chosen("overlay_data_weight", model.weight if family != "external" else weight())
             if family == "ratebook":
-                return score_ratebook(model, frame, model.weight)[0]
+                return score_ratebook(model, frame, chosen)[0]
             if family == "external":
-                return model.score(frame, overlay_chosen("overlay_data_weight", weight()))
+                return model.score(frame, chosen)
+            frame = weight_column_for(model, frame, chosen)
             return model.score(frame) if family == "glm" else score_gbm(model, frame)
+
+        def weight_column_for(model, frame: pd.DataFrame, chosen: str) -> pd.DataFrame:
+            """The frame with the model's weight column set to the chosen weight. A model built with no weight (N) is
+            left as it is, since its predictions are not scaled by a weight."""
+            if model.weight == "N" or chosen == model.weight:
+                return frame
+            if chosen != "N" and chosen not in frame.columns:
+                raise ValueError(f"the data has no '{chosen}' weight column")
+            frame = frame.copy()
+            frame[model.weight] = frame[chosen] if chosen != "N" else 1.0
+            return frame
 
         @reactive.effect
         def _overlay_ext_feature_choices():
@@ -5384,9 +5398,13 @@ def make_app(
                         if loaded["scale"] == "unit" and per_unit_scale:
                             notes.append(f"Predictions are the model's output multiplied by {weight_for_scale} (expected totals).")
                     elif loaded["kind"] == "gbm":
-                        predictions = score_gbm(loaded["model"], data)
+                        predictions = score_gbm(
+                            loaded["model"], weight_column_for(loaded["model"], data, input.score_weight() or "N")
+                        )
                     else:
-                        predictions = loaded["model"].score(data)
+                        predictions = loaded["model"].score(
+                            weight_column_for(loaded["model"], data, input.score_weight() or "N")
+                        )
                     progress.set(2, message="Scoring", detail="Calculating metrics")
                     await asyncio.sleep(0)
                     objective, power = loaded.get("objective"), loaded.get("power")
