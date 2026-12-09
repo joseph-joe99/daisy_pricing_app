@@ -181,10 +181,12 @@ class ExternalModel:
         totals, which Daisy records as ``rate_weighted`` (the basis that gives totals)."""
         return "average" if self.scale == "unit" and self.weight == "N" else "rate_weighted"
 
-    def score(self, d: pd.DataFrame) -> np.ndarray:
-        """Expected totals on ``d``: the estimator's output, scaled by the weight column for a per-unit model."""
-        scaled = self.scale == "unit" and self.weight != "N"
-        return score_external_model(self.estimator, d, self.features, self.weight if scaled else None)
+    def score(self, d: pd.DataFrame, weight: str | None = None) -> np.ndarray:
+        """Expected totals on ``d``: the estimator's output, scaled by a per-unit model's weight column. ``weight``
+        is the column to scale by (default: the model's own weight)."""
+        column = self.weight if weight is None else weight
+        scaled = self.scale == "unit" and column != "N"
+        return score_external_model(self.estimator, d, self.features, column if scaled else None)
 
 
 # ---------------------------------------------------------------- GLM (ratebook)

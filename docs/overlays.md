@@ -14,9 +14,10 @@ training rows, and the adjustment is checked on test rows.
    ratebook does not record them.
    - **External model (.pkl):** choose *External model* as the file type first, then set the feature columns the model
      was fitted on (selected for you when the pickle stores its feature names, as scikit-learn, LightGBM and XGBoost
-     models do), the response and weight columns, whether it predicts totals or per unit of weight, and its objective
+     models do), whether it predicts totals or per unit of weight, and its objective
      and Tweedie variance power. Read the pickle in after setting these, because they are kept with the model when it is
-     read in. Daisy calls the model's `predict` on the chosen columns of the data, like the Scoring tab's external model
+     read in. The response and weight come from the app's Response and Weight, or from the in-sample data's
+     Response and Weight when in-sample data is loaded. Daisy calls the model's `predict` on the chosen columns of the data, like the Scoring tab's external model
      (see [scoring](scoring.md)). Encode categorical columns the way the model expects.
 3. **Model & Bootstrap Samples:** choose the base model and the number of bootstrap samples (default 500).
 4. **Calculate suggestions for all features** works through the base model's modelled features and the other data

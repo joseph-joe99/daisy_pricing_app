@@ -3720,3 +3720,13 @@ def test_external_model_without_a_class_count_still_predicts(tmp_path):
     assert model._n_classes == -1
     d = pd.DataFrame({"age": [20.0, 30.0]})
     assert score_external_model(model, d, ["age"]).tolist() == [0.0, 0.0]
+
+
+def test_external_model_score_takes_the_weight_column_to_scale_by():
+    from daisy.scoring import ExternalModel
+
+    d = pd.DataFrame({"age": [20.0, 30.0], "E": [0.5, 2.0], "N": [1.0, 1.0]})
+    model = ExternalModel(_ExternalStub(), "ext", ["age"], "y", weight="N", scale="unit")
+    assert model.score(d).tolist() == [41.0, 61.0]  # its own weight is N: output used as it is
+    assert model.score(d, "E").tolist() == [20.5, 122.0]  # the weight chosen for the data scales it
+    assert model.score(d, "N").tolist() == [41.0, 61.0]

@@ -1456,6 +1456,7 @@ def make_app(
                     class_="d-flex gap-2 mb-2",
                 ),
                 ui.output_text("overlay_data_status"),
+                ui.output_ui("overlay_data_columns"),
                 ui.input_text(
                     "overlay_test_path",
                     "Path to cleaned CSV (Out-of-sample test data)",
@@ -1494,10 +1495,6 @@ def make_app(
                         "Feature columns the model was fitted on",
                         choices=[c for c in all_cols if c not in NOT_NON_MODELLED],
                         multiple=True,
-                    ),
-                    ui.input_select("overlay_ext_response", "Response column", all_cols, selected=starting_response),
-                    ui.input_select(
-                        "overlay_ext_weight", "Weight column", ["N"] + all_cols, selected=starting_weight
                     ),
                     ui.input_radio_buttons(
                         "overlay_ext_scale",
@@ -4024,8 +4021,10 @@ def make_app(
             family: str,
             model,
         ) -> str:
-            """The response of a base model; a ratebook has none, so the app's response is used."""
-            return response() if family == "ratebook" else model.response
+            """The response of a base model, or the response chosen for the loaded in-sample data. A ratebook has none,
+            so the app's response is used."""
+            default = response() if family in ("ratebook", "external") else model.response
+            return overlay_chosen("overlay_data_response", default)
 
         def expected_for(
             family: str,
@@ -4036,7 +4035,7 @@ def make_app(
             if family == "ratebook":
                 return score_ratebook(model, frame, model.weight)[0]
             if family == "external":
-                return model.score(frame)
+                return model.score(frame, overlay_chosen("overlay_data_weight", weight()))
             return model.score(frame) if family == "glm" else score_gbm(model, frame)
 
         @reactive.effect
@@ -4050,13 +4049,6 @@ def make_app(
             ui.update_selectize(
                 "overlay_ext_features", choices=choices, selected=[c for c in current if c in choices]
             )
-
-        @reactive.effect
-        def _overlay_ext_columns_follow_app():
-            """The external model's response and weight follow the app's Response and Weight, so they are right
-            when the file is read in. They can still be changed on the Overlays tab before the file is read."""
-            ui.update_select("overlay_ext_response", selected=response())
-            ui.update_select("overlay_ext_weight", selected=weight())
 
         @reactive.effect
         @reactive.event(input.overlay_model_file, ignore_init=True)
@@ -4075,15 +4067,13 @@ def make_app(
                         ui.update_selectize("overlay_ext_features", selected=features)
                     if not features:
                         raise ValueError("choose the feature columns the model was fitted on")
-                    if not input.overlay_ext_response():
-                        raise ValueError("choose the response column")
                     name = Path(f["name"]).stem
                     external = ExternalModel(
                         estimator=estimator,
                         name=name,
                         features=features,
-                        response=input.overlay_ext_response(),
-                        weight=input.overlay_ext_weight() or "N",
+                        response=response(),  # informational: the response and weight used are looked up when needed
+                        weight=weight(),
                         scale=input.overlay_ext_scale() or "total",
                         objective=input.overlay_ext_objective() or "gamma",
                         var_power=float(input.overlay_ext_power() or 1.5),
@@ -4179,6 +4169,38 @@ def make_app(
             overlay_candidate.set(None)
             overlay_check_state.set(None)
             ui.notification_show(f"Loaded {len(data):,} unseen rows for the overlays.", type="message")
+
+        def overlay_chosen(input_id: str, default):
+            """The Overlays Data drop-down ``input_id`` when in-sample data is loaded, otherwise ``default``."""
+            if overlay_data() is None:
+                return default
+            try:
+                value = input[input_id]()
+            except SilentException:
+                return default
+            return value or default
+
+        @render.ui
+        def overlay_data_columns():
+            """Response and weight drop-downs for the in-sample data loaded on the Overlays tab, from its numeric columns."""
+            data = overlay_data()
+            if data is None:
+                return None
+            numeric = [
+                c for c in data.columns if pd.api.types.is_numeric_dtype(data[c]) and not pd.api.types.is_bool_dtype(data[c])
+            ]
+            with reactive.isolate():  # the app's Response and Weight are the starting choices only
+                app_response, app_weight = response(), weight()
+            default_response = app_response if app_response in numeric else (numeric[0] if numeric else "")
+            default_weight = app_weight if app_weight == "N" or app_weight in numeric else "N"
+            return ui.TagList(
+                ui.input_select(
+                    "overlay_data_response", "Response column (in-sample data)", numeric, selected=default_response
+                ),
+                ui.input_select(
+                    "overlay_data_weight", "Weight column (in-sample data)", ["N"] + numeric, selected=default_weight
+                ),
+            )
 
         @render.text
         def overlay_data_status():
@@ -4820,7 +4842,8 @@ def make_app(
             model, family = item["model"], item["family"]
             group = overlays_on_base(model)  # every saved overlay on this base model, applied together
             test = test.reset_index(drop=True)
-            missing = [c for c in [item["response"], model.weight] if c not in test.columns and c != "N"]
+            weight_name = overlay_chosen("overlay_data_weight", weight() if family == "external" else model.weight)
+            missing = [c for c in [item["response"], weight_name] if c not in test.columns and c != "N"]
             if missing:
                 return None, f"The test data has no column {', '.join(missing)}, so the metrics cannot be compared."
             try:
@@ -4832,11 +4855,14 @@ def make_app(
                 objective = input.overlay_ratebook_objective() or "poisson"
                 power = float(input.overlay_ratebook_power() or 1.5)
                 basis = "average"
+            elif family == "external":
+                objective, power = model_objective_power(model)
+                basis = "average" if model.scale == "unit" and weight_name == "N" else "rate_weighted"
             else:
                 objective, power = model_objective_power(model)
                 basis = model_weight_basis(model)
             kwargs = dict(
-                weight=model.weight,
+                weight=weight_name,
                 objective=objective,
                 tweedie_power=power,
                 dataset_label="Test rows",
