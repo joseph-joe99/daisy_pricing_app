@@ -131,16 +131,51 @@ def model_feature_names(estimator) -> list[str]:
     return [str(name) for name in names] if names is not None else []
 
 
+def weighted_average_response(response, weight=None) -> float:
+    """The weighted average of a response: sum(response x weight) / sum(weight), over rows with a response and a
+    positive weight. Without a weight (None) it is the plain average."""
+    y = pd.to_numeric(pd.Series(np.asarray(response)), errors="coerce").to_numpy(dtype=float)
+    w = (
+        np.ones(len(y))
+        if weight is None
+        else pd.to_numeric(pd.Series(np.asarray(weight)), errors="coerce").to_numpy(dtype=float)
+    )
+    usable = np.isfinite(y) & np.isfinite(w) & (w > 0)
+    if not usable.any():
+        raise ValueError("no rows with a response and a positive weight, so the base cannot be worked out")
+    return float(np.sum(y[usable] * w[usable]) / np.sum(w[usable]))
+
+
+def base_for_rows(
+    d: pd.DataFrame,
+    base_estimator=None,
+    base_features: list[str] | None = None,
+    response: str | None = None,
+    weight: str | None = None,
+):
+    """The base that a model's prediction is multiplied by: the base model's prediction for each row when a base
+    model is given, otherwise the weighted average of ``response`` on ``d`` (one value for every row)."""
+    if base_estimator is not None:
+        return score_external_model(base_estimator, d, base_features or [])
+    if response is None or response not in d.columns:
+        raise ValueError("choose the response column to work out the base (or give a base model file)")
+    if weight not in (None, "N") and weight not in d.columns:
+        raise ValueError(f"the data has no '{weight}' weight column for the base")
+    return weighted_average_response(d[response], None if weight in (None, "N") else d[weight])
+
+
 def score_external_model(
     model,
     d: pd.DataFrame,
     features: list[str],
     weight_column: str | None = None,
+    base=None,
 ) -> np.ndarray:
     """Predictions of an external model on ``d``, using only the ``features`` columns.
 
-    The model's output is taken as totals. When ``weight_column`` is given, the output is taken per unit of weight
-    and multiplied by that column, to give expected totals.
+    The model's output is taken as totals. When ``base`` is given (a number, or one value per row) the output is
+    multiplied by it first. When ``weight_column`` is given, the output is taken per unit of weight and multiplied
+    by that column, to give expected totals.
     """
     if not features:
         raise ValueError("choose the feature columns the model was fitted on")
@@ -151,6 +186,8 @@ def score_external_model(
     if raw.size != len(d):
         raise ValueError(f"the model returned {raw.size:,} predictions for {len(d):,} rows")
     predictions = raw.reshape(len(d))
+    if base is not None:
+        predictions = predictions * np.broadcast_to(np.asarray(base, dtype=float), predictions.shape)
     if weight_column is not None:
         if weight_column not in d.columns:
             raise ValueError(f"the scoring data has no '{weight_column}' weight column")
@@ -174,6 +211,9 @@ class ExternalModel:
     scale: str = "total"  # "total": output is totals; "unit": output per unit of weight, scaled by the weight
     objective: str | None = None
     var_power: float | None = 1.5
+    multiply_by_base: bool = False  # multiply the output by a base: a base model's prediction, or the weighted average
+    base_estimator: object = None  # the base model, when one is given; None uses the weighted average response
+    base_features: list = field(default_factory=list)
 
     @property
     def weight_basis(self) -> str:
@@ -181,12 +221,12 @@ class ExternalModel:
         totals, which Daisy records as ``rate_weighted`` (the basis that gives totals)."""
         return "average" if self.scale == "unit" and self.weight == "N" else "rate_weighted"
 
-    def score(self, d: pd.DataFrame, weight: str | None = None) -> np.ndarray:
-        """Expected totals on ``d``: the estimator's output, scaled by a per-unit model's weight column. ``weight``
-        is the column to scale by (default: the model's own weight)."""
+    def score(self, d: pd.DataFrame, weight: str | None = None, base=None) -> np.ndarray:
+        """Expected totals on ``d``: the estimator's output, multiplied by ``base`` when given, and scaled by a per-unit
+        model's weight column. ``weight`` is the column to scale by (default: the model's own weight)."""
         column = self.weight if weight is None else weight
         scaled = self.scale == "unit" and column != "N"
-        return score_external_model(self.estimator, d, self.features, column if scaled else None)
+        return score_external_model(self.estimator, d, self.features, column if scaled else None, base=base)
 
 
 # ---------------------------------------------------------------- GLM (ratebook)

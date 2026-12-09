@@ -74,6 +74,7 @@ from .scoring import (
     read_gbm_pickle,
     ratebook_weight_basis,
     ExternalModel,
+    base_for_rows,
     model_feature_names,
     read_external_model,
     read_ratebook,
@@ -1506,6 +1507,18 @@ def make_app(
                         "overlay_ext_objective", "Objective (for PoDE)", DEVIANCE_OBJECTIVES, selected="gamma"
                     ),
                     ui.input_numeric("overlay_ext_power", "Tweedie var.power", 1.5, min=1.01, max=1.99, step=0.05),
+                    ui.input_checkbox("overlay_ext_base", "Multiply predictions by a base", False),
+                    ui.panel_conditional(
+                        "input.overlay_ext_base",
+                        ui.input_file(
+                            "overlay_ext_base_file", "Base model pickle (optional)", accept=[".pkl", ".pickle"]
+                        ),
+                        ui.p(
+                            "Without a base file the base is the weighted average of the response and weight of the "
+                            "in-sample data (or of the KPI when none is loaded).",
+                            class_="text-muted small",
+                        ),
+                    ),
                 ),
                 ui.p(
                     "Files read in here appear in the Base model list. Only open model files you trust: loading a "
@@ -1659,6 +1672,18 @@ def make_app(
                         "The model predicts",
                         {"total": "Totals (same as the response)", "unit": "Per unit of weight (multiplied by the weight)"},
                         selected="total",
+                    ),
+                    ui.input_checkbox("score_ext_base", "Multiply predictions by a base", False),
+                    ui.panel_conditional(
+                        "input.score_ext_base",
+                        ui.input_file(
+                            "score_ext_base_file", "Base model pickle (optional)", accept=[".pkl", ".pickle"]
+                        ),
+                        ui.p(
+                            "Without a base file the base is the weighted average of the response and weight in the "
+                            "data (chosen under 3. KPI & Model Objective).",
+                            class_="text-muted small",
+                        ),
                     ),
                     ui.p(
                         "The model's predict(DataFrame) is called on the chosen columns. Encode categorical columns the "
@@ -4037,7 +4062,16 @@ def make_app(
             if family == "ratebook":
                 return score_ratebook(model, frame, chosen)[0]
             if family == "external":
-                return model.score(frame, chosen)
+                base = None
+                if model.multiply_by_base:
+                    if model.base_estimator is not None:
+                        base = base_for_rows(frame, model.base_estimator, model.base_features)
+                    else:  # the weighted average response of the training rows
+                        reference = overlay_frames()[0]
+                        base = base_for_rows(
+                            reference, response=response_for(family, model), weight=chosen
+                        )
+                return model.score(frame, chosen, base=base)
             frame = weight_column_for(model, frame, chosen)
             return model.score(frame) if family == "glm" else score_gbm(model, frame)
 
@@ -4082,6 +4116,12 @@ def make_app(
                     if not features:
                         raise ValueError("choose the feature columns the model was fitted on")
                     name = Path(f["name"]).stem
+                    base_estimator, base_features = None, []
+                    if input.overlay_ext_base() and input.overlay_ext_base_file():
+                        base_estimator = read_external_model(input.overlay_ext_base_file()[0]["datapath"])
+                        base_features = _detected_features(
+                            model_feature_names(base_estimator), all_cols, "Overlays"
+                        ) or list(features)
                     external = ExternalModel(
                         estimator=estimator,
                         name=name,
@@ -4091,6 +4131,9 @@ def make_app(
                         scale=input.overlay_ext_scale() or "total",
                         objective=input.overlay_ext_objective() or "gamma",
                         var_power=float(input.overlay_ext_power() or 1.5),
+                        multiply_by_base=bool(input.overlay_ext_base()),
+                        base_estimator=base_estimator,
+                        base_features=base_features,
                     )
                     item = {"family": "external", "model": external, "name": name}
                 elif f["name"].lower().endswith(".xlsx"):
@@ -5258,6 +5301,17 @@ def make_app(
                     features = _detected_features(model_feature_names(model), columns, "Scoring", warn=False)
                 if not features:
                     return {"error": "Choose the feature columns the model was fitted on."}
+                base_estimator, base_features = None, []
+                if input.score_ext_base() and input.score_ext_base_file():
+                    try:
+                        base_estimator = read_external_model(input.score_ext_base_file()[0]["datapath"])
+                    except Exception as e:
+                        return {"error": f"Could not read the base model: {e}"}
+                    data = score_data()
+                    columns = list(data.columns) if data is not None else []
+                    base_features = _detected_features(
+                        model_feature_names(base_estimator), columns, "Scoring", warn=False
+                    ) or list(features)
                 return {
                     "kind": "external",
                     "model": model,
@@ -5268,6 +5322,9 @@ def make_app(
                     "weight": None,
                     "features": features,
                     "scale": input.score_ext_scale() or "total",
+                    "multiply_by_base": bool(input.score_ext_base()),
+                    "base_estimator": base_estimator,
+                    "base_features": base_features,
                 }
             if source == "gbm_pkl":
                 files = input.score_gbm_file()
@@ -5389,11 +5446,29 @@ def make_app(
                         per_unit_scale = loaded["scale"] == "unit" and weight_for_scale != "N"
                         if loaded["scale"] == "unit" and weight_for_scale == "N":
                             notes.append("Per unit of weight was chosen but no weight column is selected, so the predictions are not scaled.")
+                        base = None
+                        if loaded["multiply_by_base"]:
+                            base = base_for_rows(
+                                data,
+                                loaded["base_estimator"],
+                                loaded["base_features"],
+                                response=input.score_response() or None,
+                                weight=weight_for_scale,
+                            )
+                            notes.append(
+                                "Predictions are multiplied by "
+                                + (
+                                    "the base model's prediction for each row."
+                                    if loaded["base_estimator"] is not None
+                                    else f"the weighted average response ({float(np.mean(base)):,.4g})."
+                                )
+                            )
                         predictions = score_external_model(
                             loaded["model"],
                             data,
                             loaded["features"],
                             weight_for_scale if per_unit_scale else None,
+                            base=base,
                         )
                         if loaded["scale"] == "unit" and per_unit_scale:
                             notes.append(f"Predictions are the model's output multiplied by {weight_for_scale} (expected totals).")

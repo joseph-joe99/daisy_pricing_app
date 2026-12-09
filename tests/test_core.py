@@ -3730,3 +3730,30 @@ def test_external_model_score_takes_the_weight_column_to_scale_by():
     assert model.score(d).tolist() == [41.0, 61.0]  # its own weight is N: output used as it is
     assert model.score(d, "E").tolist() == [20.5, 122.0]  # the weight chosen for the data scales it
     assert model.score(d, "N").tolist() == [41.0, 61.0]
+
+
+def test_weighted_average_response_is_the_exposure_weighted_mean():
+    from daisy.scoring import weighted_average_response
+
+    assert weighted_average_response([10.0, 20.0], [1.0, 3.0]) == 17.5  # (10 + 60) / 4
+    assert weighted_average_response([10.0, 20.0]) == 15.0  # no weight: plain average
+    assert weighted_average_response([10.0, np.nan, 30.0], [1.0, 1.0, 0.0]) == 10.0  # blank response, zero weight
+    with pytest.raises(ValueError, match="positive weight"):
+        weighted_average_response([np.nan], [1.0])
+
+
+def test_base_model_or_weighted_average_is_multiplied_into_the_prediction():
+    from daisy.scoring import ExternalModel, base_for_rows, score_external_model
+
+    d = pd.DataFrame({"age": [20.0, 30.0], "y": [10.0, 20.0], "E": [1.0, 3.0]})
+    constant = base_for_rows(d, response="y", weight="E")
+    assert constant == 17.5
+    # output 41 and 61 times the weighted-average base
+    assert score_external_model(_ExternalStub(), d, ["age"], base=constant).tolist() == [41.0 * 17.5, 61.0 * 17.5]
+    model = ExternalModel(_ExternalStub(), "ext", ["age"], "y", weight="E", scale="unit", multiply_by_base=True)
+    assert model.score(d, base=constant).tolist() == [41.0 * 17.5 * 1.0, 61.0 * 17.5 * 3.0]
+    per_row = base_for_rows(d, base_estimator=_ExternalStub(), base_features=["age"])
+    assert per_row.tolist() == [41.0, 61.0]
+    assert score_external_model(_ExternalStub(), d, ["age"], base=per_row).tolist() == [41.0**2, 61.0**2]
+    with pytest.raises(ValueError, match="choose the response column"):
+        base_for_rows(d)

@@ -17,6 +17,9 @@ The **Scoring** tab scores a cleaned CSV of unseen data and measures the predict
      the scoring data and uses its output as the prediction. Choose whether the model predicts totals (the same as
      the response) or per unit of weight, in which case Daisy multiplies by the weight column. Categorical columns
      must be encoded the way the model expects, because Daisy passes the columns as they are in the CSV.
+     Tick *Multiply predictions by a base* to multiply each prediction by a base first: the prediction of a base
+     pickle you read in (one per row), or without a base file the weighted average of the response and weight in the
+     data. The base comes before the per-unit weight scaling, as the ratebook does with its base prediction.
      Metrics, charts and the report work as for the other models. The model's objective is not known, so pick it
      under KPI & Model Objective.
 3. **KPI & Model Objective:** choose the response and weight columns. Pick *None* to skip metrics. For a ratebook,

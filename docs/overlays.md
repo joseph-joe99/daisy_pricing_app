@@ -63,4 +63,6 @@ GINI, PoDE, RMSE and Within 5, 10 and 20%, with the change and whether it improv
 - A level that is unseen in training, or blank, uses a relativity of 1.
 - Unsaved edits to the grid are lost when you switch features.
 - Non-modelled columns with many distinct values make the calculation slower.
+- An external model with *Multiply predictions by a base* uses a base pickle's prediction for each row, or the
+  weighted average response of the training rows when no base file is given.
 - An external model has no importance ranking, so its modelled features keep the order they were chosen in.
