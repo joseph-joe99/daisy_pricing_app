@@ -49,6 +49,20 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout certs/daisy.key -out certs/dai
 The app has no login, so anyone who can reach its address can see the data, and the Scoring tab reads files from
 this computer. Only share it on a network you trust.
 
+## Demo data
+
+The demo app uses a UK motor insurance dataset from Mendeley Data:
+<https://data.mendeley.com/datasets/sw4jmdb2sm/1>
+
+Notes:
+
+- The app loads it from `daisy/data/insurance.csv` (about 283,000 rows), with the matching specification files
+  `insurance_feature_spec.csv`, `insurance_kpi_spec.csv` and `insurance_filter_spec.csv`, and the GLM formula in
+  `glm_formula.csv`, all in `daisy/data/`.
+- The CSV in `daisy/data/` is a copy prepared for this app. Check the dataset page for its licence, authors and
+  citation terms before you publish results from it, and cite it as the page asks.
+- The data is for demonstration only. Its results are not a pricing recommendation.
+
 ## Using your own data
 
 ```python
