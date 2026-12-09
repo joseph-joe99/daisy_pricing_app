@@ -4262,6 +4262,16 @@ def make_app(
             overlay_check_state.set(None)
             ui.notification_show(f"Loaded {len(data):,} unseen rows for the overlays.", type="message")
 
+        def overlay_weight_values(frame: pd.DataFrame, family: str, model) -> np.ndarray:
+            """The weight of each row of ``frame``: the chosen Weight column (in-sample data, or the app's weight for an
+            external model), otherwise the model's own weight. Rows count 1 when the weight is N."""
+            name = overlay_chosen("overlay_data_weight", weight() if family == "external" else model.weight)
+            if name == "N":
+                return np.ones(len(frame))
+            if name not in frame.columns:
+                raise ValueError(f"the data has no '{name}' weight column")
+            return pd.to_numeric(frame[name], errors="coerce").to_numpy(dtype=float)
+
         def overlay_chosen(input_id: str, default):
             """The Overlays Data drop-down ``input_id`` when in-sample data is loaded, otherwise ``default``."""
             if overlay_data() is None:
@@ -4415,6 +4425,7 @@ def make_app(
             try:
                 expected = expected_for(family, model, train)
                 actual = train[response_name].to_numpy(dtype=float)
+                weights = overlay_weight_values(train, family, model)
             except Exception as e:
                 _notify_error("Could not score the data with the base model", e)
                 return
@@ -4437,7 +4448,7 @@ def make_app(
                         minimum, maximum = (None, None) if categorical else spec_chart_limits(feat_df, feature)
                         keys = band_starts(train[feature], banding, levels, minimum, maximum)
                         suggestion = suggest(
-                            band_table(actual, expected, keys),
+                            band_table(actual, expected, keys, weight=weights),
                             bootstrap_intervals(actual, expected, keys, samples=samples, percents=percents),
                             percents=percents,
                         )
@@ -4493,7 +4504,7 @@ def make_app(
                 {
                     "Band": [band_label(start, cand["banding"], cand["levels"]) for start in s.index],
                     "Start": s.index.to_numpy(dtype=float),
-                    "Rows": s["n"].to_numpy(),
+                    "Weight": s["W"].round(2).to_numpy(),
                     "Actual": s["A"].round(2).to_numpy(),
                     "Expected": s["E"].round(2).to_numpy(),
                     "A/E": s["AE"].round(4).to_numpy(),

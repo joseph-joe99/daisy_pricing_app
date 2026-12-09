@@ -105,14 +105,17 @@ def band_table(
     actual,
     expected,
     keys,
+    weight=None,
 ) -> pd.DataFrame:
-    """Rows, actual total, expected total and A/E for each band (rows with a missing value are left out)."""
+    """Rows, weight, actual total, expected total and A/E for each band (rows with a missing value are left out).
+    ``W`` is the sum of the weight column over the band's rows (the row count when no weight is given)."""
     a = np.asarray(actual, dtype=float)
     e = np.asarray(expected, dtype=float)
     k = np.asarray(keys, dtype=float)
-    keep = np.isfinite(a) & np.isfinite(e) & np.isfinite(k)
-    frame = pd.DataFrame({"band": k[keep], "A": a[keep], "E": e[keep]})
-    table = frame.groupby("band").agg(n=("A", "size"), A=("A", "sum"), E=("E", "sum"))
+    w = np.ones(len(a)) if weight is None else np.asarray(weight, dtype=float)
+    keep = np.isfinite(a) & np.isfinite(e) & np.isfinite(k) & np.isfinite(w)
+    frame = pd.DataFrame({"band": k[keep], "A": a[keep], "E": e[keep], "W": w[keep]})
+    table = frame.groupby("band").agg(n=("A", "size"), W=("W", "sum"), A=("A", "sum"), E=("E", "sum"))
     table["AE"] = table["A"] / table["E"].where(table["E"] != 0)
     return table
 

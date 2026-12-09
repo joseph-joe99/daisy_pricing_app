@@ -3757,3 +3757,17 @@ def test_base_model_or_weighted_average_is_multiplied_into_the_prediction():
     assert score_external_model(_ExternalStub(), d, ["age"], base=per_row).tolist() == [41.0**2, 61.0**2]
     with pytest.raises(ValueError, match="choose the response column"):
         base_for_rows(d)
+
+
+def test_band_table_sums_the_weight_per_band_and_keeps_the_row_count():
+    from daisy.overlay import band_table
+
+    actual = np.array([10.0, 20.0, 30.0])
+    expected = np.array([9.0, 18.0, 33.0])
+    keys = np.array([0.0, 0.0, 1.0])
+    weight = np.array([2.0, 3.0, 4.0])
+    table = band_table(actual, expected, keys, weight=weight)
+    assert table.loc[0.0, "n"] == 2 and table.loc[0.0, "W"] == 5.0
+    assert table.loc[1.0, "n"] == 1 and table.loc[1.0, "W"] == 4.0
+    unweighted = band_table(actual, expected, keys)
+    assert unweighted["W"].tolist() == unweighted["n"].tolist()
