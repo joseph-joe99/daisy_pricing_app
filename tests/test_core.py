@@ -3605,3 +3605,96 @@ def test_overlay_ranges_can_be_set_per_calculation_and_are_validated():
     out = overlay.suggest(table, intervals, percents=(60, 90, 95))
     assert set(out["status"]) <= {"Adjust", "Review", "Keep at 1"}
     assert out.loc[1.0, "status"] == "Adjust"  # A/E 1.5 is outside its widest (95%) range
+
+
+class _ExternalStub:
+    """A stand-in for a model fitted outside Daisy: predicts 2 x the first feature plus 1 for each row."""
+
+    def predict(self, X):
+        return 2 * X["age"].to_numpy(float) + 1
+
+
+def test_external_model_pickle_needs_a_predict_method(tmp_path):
+    from daisy.scoring import read_external_model
+
+    good = tmp_path / "good.pkl"
+    good.write_bytes(pickle.dumps(_ExternalStub()))
+    assert callable(read_external_model(good).predict)
+    bad = tmp_path / "bad.pkl"
+    bad.write_bytes(pickle.dumps({"not": "a model"}))
+    with pytest.raises(ValueError, match="predict"):
+        read_external_model(bad)
+
+
+def test_external_model_scores_the_chosen_columns_as_totals():
+    from daisy.scoring import score_external_model
+
+    d = pd.DataFrame({"age": [20.0, 30.0], "other": ["x", "y"], "N": [0.5, 2.0]})
+    predictions = score_external_model(_ExternalStub(), d, ["age"])
+    assert predictions.tolist() == [41.0, 61.0]
+
+
+def test_external_model_per_unit_output_is_multiplied_by_weight():
+    from daisy.scoring import score_external_model
+
+    d = pd.DataFrame({"age": [20.0, 30.0], "N": [0.5, 2.0]})
+    predictions = score_external_model(_ExternalStub(), d, ["age"], weight_column="N")
+    assert predictions.tolist() == [20.5, 122.0]
+
+
+def test_external_model_reports_missing_features_and_wrong_row_counts():
+    from daisy.scoring import score_external_model
+
+    d = pd.DataFrame({"age": [20.0, 30.0]})
+    with pytest.raises(ValueError, match="missing model features: income"):
+        score_external_model(_ExternalStub(), d, ["income"])
+    with pytest.raises(ValueError, match="choose the feature columns"):
+        score_external_model(_ExternalStub(), d, [])
+
+    class _Short:
+        def predict(self, X):
+            return [1.0]
+
+    with pytest.raises(ValueError, match="returned 1 predictions for 2 rows"):
+        score_external_model(_Short(), d, ["age"])
+
+
+def test_external_model_overlay_wrapper_has_the_attributes_overlays_read():
+    from daisy.gbm import model_objective_power, model_weight_basis
+    from daisy.scoring import ExternalModel
+
+    d = pd.DataFrame({"age": [20.0, 30.0], "E": [0.5, 2.0]})
+    total = ExternalModel(_ExternalStub(), "ext", ["age"], "y", weight="E", scale="total", objective="gamma", var_power=1.5)
+    assert total.score(d).tolist() == [41.0, 61.0]
+    assert model_objective_power(total) == ("gamma", 1.5)
+    assert model_weight_basis(total) == "total"
+    per_unit = ExternalModel(_ExternalStub(), "ext", ["age"], "y", weight="E", scale="unit", objective="gamma")
+    assert per_unit.score(d).tolist() == [20.5, 122.0]  # output x weight
+    assert model_weight_basis(per_unit) == "total"
+    no_weight = ExternalModel(_ExternalStub(), "ext", ["age"], "y", weight="N", scale="unit", objective="gamma")
+    assert no_weight.score(d).tolist() == [41.0, 61.0]  # no weight column: the output is used as it is
+    assert model_weight_basis(no_weight) == "average"
+
+
+def test_model_feature_names_are_read_from_fitted_models():
+    from daisy.scoring import model_feature_names
+
+    class _SklearnLike:
+        feature_names_in_ = np.array(["age", "vehicle_value"], dtype=object)
+
+    class _LightGBMWrapper:
+        feature_name_ = ["age", "seats"]
+
+    class _Booster:
+        def feature_name(self):
+            return ["driver_age"]
+
+    class _XGBoostLike:
+        def get_booster(self):
+            return SimpleNamespace(feature_names=["power"])
+
+    assert model_feature_names(_SklearnLike()) == ["age", "vehicle_value"]
+    assert model_feature_names(_LightGBMWrapper()) == ["age", "seats"]
+    assert model_feature_names(_Booster()) == ["driver_age"]
+    assert model_feature_names(_XGBoostLike()) == ["power"]
+    assert model_feature_names(_ExternalStub()) == []
