@@ -11,6 +11,7 @@ import uuid
 import os
 import re
 import subprocess
+import traceback
 from itertools import combinations
 import io
 import json
@@ -1489,7 +1490,10 @@ def make_app(
                         class_="text-muted small",
                     ),
                     ui.input_selectize(
-                        "overlay_ext_features", "Feature columns the model was fitted on", choices=all_cols, multiple=True
+                        "overlay_ext_features",
+                        "Feature columns the model was fitted on",
+                        choices=[c for c in all_cols if c not in NOT_NON_MODELLED],
+                        multiple=True,
                     ),
                     ui.input_select("overlay_ext_response", "Response column", all_cols, selected=starting_response),
                     ui.input_select(
@@ -4036,6 +4040,25 @@ def make_app(
             return model.score(frame) if family == "glm" else score_gbm(model, frame)
 
         @reactive.effect
+        def _overlay_ext_feature_choices():
+            """The external model's feature columns leave out the response, weight and train_test, as the Overlays
+            feature drop-down leaves them out of the Non-modelled features. Chosen columns that stay are kept."""
+            excluded = {response(), weight(), *NOT_NON_MODELLED}
+            choices = [c for c in all_cols if c not in excluded]
+            with reactive.isolate():
+                current = list(input.overlay_ext_features() or [])
+            ui.update_selectize(
+                "overlay_ext_features", choices=choices, selected=[c for c in current if c in choices]
+            )
+
+        @reactive.effect
+        def _overlay_ext_columns_follow_app():
+            """The external model's response and weight follow the app's Response and Weight, so they are right
+            when the file is read in. They can still be changed on the Overlays tab before the file is read."""
+            ui.update_select("overlay_ext_response", selected=response())
+            ui.update_select("overlay_ext_weight", selected=weight())
+
+        @reactive.effect
         @reactive.event(input.overlay_model_file, ignore_init=True)
         def _overlay_load_file():
             """Read a model file uploaded on the Overlays tab: a ratebook (.xlsx) or a GBM pickle."""
@@ -5369,6 +5392,7 @@ def make_app(
                         metrics_error = "No response column selected, so metrics were skipped."
                     progress.set(3, message="Scoring", detail="Done")
             except Exception as e:
+                traceback.print_exc()  # the full traceback, for the terminal
                 _notify_error("Could not score the data", e)
                 return
             per_unit = loaded["kind"] in ("glm", "gbm") and model_weight_basis(loaded["model"]) == "average"
